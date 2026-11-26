@@ -14,6 +14,7 @@ use llm_relay::wire::anthropic::MessagesResponse;
 use crate::AppState;
 use crate::capture::{Capture, capture_byte_stream};
 use crate::error::ProxyError;
+use crate::refusal::RefusalLog;
 use crate::transforms::{
     stream_anthropic_to_openai_with_usage, transform_openai_request, transform_openai_response,
 };
@@ -218,6 +219,7 @@ pub async fn chat_completions(
             .await;
     }
 
+    let refusals = RefusalLog::new(&model, &auth.client_key.id, response.headers());
     if stream {
         let body_stream = capture_byte_stream(
             response.bytes_stream(),
@@ -230,6 +232,7 @@ pub async fn chat_completions(
             state.clone(),
             key_id,
             prepared.tool_name_map.clone(),
+            refusals,
         );
 
         match Response::builder()
@@ -255,7 +258,11 @@ pub async fn chat_completions(
             capture.write_upstream_body(&text).await;
         }
 
-        let anthropic_response = match from_str::<MessagesResponse>(&text) {
+        let response = from_str::<Value>(&text).and_then(|raw| {
+            refusals.anthropic_message(&raw);
+            serde_json::from_value::<MessagesResponse>(raw)
+        });
+        let anthropic_response = match response {
             Ok(r) => r,
             Err(e) => {
                 return ProxyError::ParseError(format!("Failed to parse response: {}", e))

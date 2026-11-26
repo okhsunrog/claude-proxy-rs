@@ -86,6 +86,8 @@ Set `CLAUDE_PROXY_CAPTURE_DIR=/path/to/captures` to write one directory per infe
 
 Capture files may contain prompts, tool results, code, and model outputs. API keys, authorization headers, and cookies are redacted from headers, but the capture directory should still be treated as sensitive.
 
+Provider-marked refusals are logged as `upstream_refusal` at info level, even with captures disabled. To see them on a managed deployment, run `journalctl -u claude-proxy.service -g upstream_refusal`. The event includes model and request metadata when available. It omits prompt and response text.
+
 ### Data storage
 
 All data (OAuth credentials, API keys, usage) is stored in PostgreSQL. Configure the connection with `CLAUDE_PROXY_DATABASE_URL` or `DATABASE_URL`.

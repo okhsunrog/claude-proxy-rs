@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::auth::usage::usage_from_json;
 use crate::capture::{Capture, capture_byte_stream};
 use crate::error::ProxyError;
+use crate::refusal::RefusalLog;
 use crate::transforms::{restore_response_tool_names, stream_restore_native_tool_names_with_usage};
 
 use super::auth::{authenticate_anthropic, build_anthropic_request, extract_client_betas};
@@ -247,6 +248,7 @@ pub async fn messages(
             .await;
     }
 
+    let refusals = RefusalLog::new(&model, &auth.client_key.id, response.headers());
     if stream {
         let body_stream = capture_byte_stream(
             response.bytes_stream(),
@@ -261,6 +263,7 @@ pub async fn messages(
             model,
             tool_name_map,
             thread_turn,
+            refusals,
         );
 
         match Response::builder()
@@ -293,6 +296,8 @@ pub async fn messages(
                     .to_anthropic_response();
             }
         };
+
+        refusals.anthropic_message(&json_response);
 
         // Record token usage (per-model; global is derived via aggregation)
         if let Some(usage) = json_response.get("usage") {

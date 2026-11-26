@@ -25,6 +25,7 @@ use llm_relay::Usage;
 use llm_relay::anthropic::tool_names::strip_mcp_prefix;
 
 use crate::AppState;
+use crate::refusal::RefusalLog;
 use crate::transforms::tool_aliases::ToolNameMap;
 
 /// Keep-alive interval for SSE streams (prevents proxy/load balancer timeouts).
@@ -117,8 +118,13 @@ pub fn stream_anthropic_to_openai_with_usage(
     state: Arc<AppState>,
     key_id: String,
     tool_name_map: ToolNameMap,
+    refusals: RefusalLog,
 ) -> impl Stream<Item = Result<Bytes, IoError>> + Send {
-    let events = tracked_events(body, recorder(state, key_id, model.clone()));
+    let events = tracked_events(
+        body,
+        recorder(state, key_id, model.clone()),
+        refusals.anthropic_stream(),
+    );
     openai_events(events, model, tool_name_map)
 }
 
@@ -297,10 +303,15 @@ pub fn stream_restore_native_tool_names_with_usage(
     model: String,
     tool_name_map: ToolNameMap,
     thread_turn: Option<crate::thread_state::Turn>,
+    refusals: RefusalLog,
 ) -> impl Stream<Item = Result<Bytes, IoError>> + Send {
     native_events(
         crate::thread_state::track(
-            tracked_events(body, recorder(state, key_id, model)),
+            tracked_events(
+                body,
+                recorder(state, key_id, model),
+                refusals.anthropic_stream(),
+            ),
             thread_turn,
         ),
         tool_name_map,
@@ -399,6 +410,7 @@ fn recorder(state: Arc<AppState>, key_id: String, model: String) -> impl FnOnce(
 fn tracked_events<E: std::fmt::Display + Send + 'static>(
     body: impl Stream<Item = Result<Bytes, E>> + Send,
     finish: impl FnOnce(Usage) + Send,
+    mut observe: impl FnMut(&Value) + Send,
 ) -> impl Stream<Item = Result<Value, IoError>> + Send {
     let finalizer = UsageFinalizer {
         usage: Usage::default(),
@@ -417,6 +429,7 @@ fn tracked_events<E: std::fmt::Display + Send + 'static>(
                 Err(e) => { usage.finish(); yield Err(IoError::other(e)); return; }
             };
             let terminal = matches!(value.get("type").and_then(Value::as_str), Some("message_stop" | "error"));
+            observe(&value);
             usage.observe(&value);
             if terminal { usage.finish(); }
             yield Ok(value);
@@ -594,6 +607,7 @@ mod regression_tests {
                 let events = tracked_events(
                     input(vec![Bytes::copy_from_slice(a), Bytes::copy_from_slice(b)]),
                     finish,
+                    |_| {},
                 );
                 let output: Vec<_> = if native {
                     native_events(events, ToolNameMap::default())
@@ -631,7 +645,7 @@ mod regression_tests {
             b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",
         )])
         .chain(stream::pending());
-        let mut events = Box::pin(tracked_events(body, finish));
+        let mut events = Box::pin(tracked_events(body, finish, |_| {}));
         events.next().await.unwrap().unwrap();
         drop(events);
         let reports = reports.lock().unwrap();
@@ -683,7 +697,9 @@ mod regression_tests {
             if transport_error {
                 chunks.push(Err(IoError::other("broken connection")));
             }
-            let output: Vec<_> = tracked_events(stream::iter(chunks), finish).collect().await;
+            let output: Vec<_> = tracked_events(stream::iter(chunks), finish, |_| {})
+                .collect()
+                .await;
             assert!(output.last().unwrap().is_err());
             assert_eq!(reports.lock().unwrap().len(), 1);
             assert_eq!(reports.lock().unwrap()[0].input_tokens, 12);
@@ -694,7 +710,7 @@ mod regression_tests {
     async fn upstream_error_is_forwarded_without_success_marker() {
         for native in [false, true] {
             let (reports, finish) = observed();
-            let events = tracked_events(input(vec![Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")]), finish);
+            let events = tracked_events(input(vec![Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")]), finish, |_| {});
             let chunks: Vec<_> = if native {
                 native_events(events, ToolNameMap::default())
                     .collect()
@@ -773,6 +789,7 @@ mod regression_tests {
             let events = tracked_events(
                 input(vec![Bytes::from_static(prefix.as_bytes())]).chain(stream::pending()),
                 finish,
+                |_| {},
             );
             if native {
                 let mut response = Box::pin(native_events(events, ToolNameMap::default()));
@@ -793,11 +810,35 @@ mod regression_tests {
     }
 
     #[tokio::test]
+    async fn observing_refusal_preserves_the_client_stream() {
+        let stop = json!({"type":"message_delta", "delta":{
+            "stop_reason":"refusal", "stop_details":{"category":"example"}
+        }});
+        let body = format!("data: {stop}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let mut observed = Vec::new();
+        let mut chunks = Box::pin(native_events(
+            tracked_events(
+                input(vec![Bytes::from(body)]),
+                |_| {},
+                |event| {
+                    observed.push(event.clone());
+                },
+            ),
+            ToolNameMap::default(),
+        ));
+        let first = chunks.next().await.unwrap().unwrap();
+        assert_eq!(first, format!("event: message_delta\ndata: {stop}\n\n"));
+        drop(chunks);
+        assert_eq!(observed, [stop]);
+    }
+
+    #[tokio::test]
     async fn malformed_event_fails_instead_of_silently_disappearing() {
         let (reports, finish) = observed();
         let output: Vec<_> = tracked_events(
             input(vec![Bytes::from_static(b"data: {broken}\n\n")]),
             finish,
+            |_| {},
         )
         .collect()
         .await;

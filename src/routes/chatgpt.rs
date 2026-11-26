@@ -1,7 +1,7 @@
 //! Single-account GPT inference over the subscription Responses endpoint.
 // JSON reads return Null for missing fields; writes below target validated or constructed objects.
 #![allow(clippy::indexing_slicing)]
-use crate::{AppState, error::ProxyError, transforms::responses as compat};
+use crate::{AppState, error::ProxyError, refusal::RefusalLog, transforms::responses as compat};
 use axum::{
     Json,
     body::Body,
@@ -230,13 +230,14 @@ async fn execute(
             .write_upstream_response(response.status(), response.headers())
             .await;
     }
+    let refusals = RefusalLog::new(&model, &client_key.id, response.headers());
     let body_stream = crate::capture::capture_byte_stream(
         response.bytes_stream(),
         capture.as_ref().map(|c| c.upstream_stream_path()),
     );
     let key_id = client_key.id;
     let tracked_model = model.clone();
-    let events = tracked_events(body_stream, move |usage| {
+    let record_usage = move |usage| {
         tokio::spawn(async move {
             let resets = state.usage_cache.snapshot().await.window_state();
             if let Err(e) = state
@@ -247,7 +248,8 @@ async fn execute(
                 tracing::warn!("Cannot record GPT usage: {e}");
             }
         });
-    });
+    };
+    let events = tracked_events(body_stream, record_usage, refusals.gpt_stream());
     if streaming {
         let stream = wire_stream(events, Encoder::new(protocol, model, include_usage));
         let mut response = (
@@ -310,6 +312,7 @@ fn attach_warning(response: &mut Response, warning: &str) {
 fn tracked_events<E: std::fmt::Display + Send + 'static>(
     body: impl Stream<Item = Result<Bytes, E>> + Send,
     finish: impl FnOnce(llm_relay::Usage) + Send,
+    mut observe: impl FnMut(&Value) + Send,
 ) -> impl Stream<Item = Result<Decoded, io::Error>> + Send {
     let guard = UsageGuard {
         usage: None,
@@ -328,6 +331,7 @@ fn tracked_events<E: std::fmt::Display + Send + 'static>(
                 Err(_error)=>{yield Err(io::Error::other("ChatGPT stream timed out"));return;},
             };
             let raw:Value=match serde_json::from_str(&event.data) { Ok(v)=>v,Err(_error)=>{yield Err(io::Error::other("Invalid ChatGPT event JSON"));return;} };
+            observe(&raw);
             let decoded=decoder.decode(raw);
             guard.usage=decoder.usage().cloned();
             match decoded {
@@ -382,6 +386,7 @@ mod tests {
         let mut stream = Box::pin(tracked_events(
             futures_util::stream::iter(chunks),
             move |u| callback.lock().unwrap().push(u),
+            |_| {},
         ));
         assert_eq!(
             stream.next().await.unwrap().unwrap().native["delta"],
@@ -400,7 +405,7 @@ mod tests {
     async fn truncated_stream_is_an_error_without_success_sentinel() {
         let body=futures_util::stream::iter([Ok::<_,io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"created_at\":1}}\n\n"))]);
         let chunks: Vec<_> = wire_stream(
-            tracked_events(body, |_| {}),
+            tracked_events(body, |_| {}, |_| {}),
             Encoder::new(Protocol::ChatCompletions, "gpt-test".into(), false),
         )
         .collect()
@@ -413,13 +418,31 @@ mod tests {
         assert!(!text.contains("[DONE]"));
     }
     #[tokio::test]
+    async fn observing_refusal_preserves_the_provider_event() {
+        let refusal = json!({"type":"response.refusal.delta", "delta":"declined",
+            "output_index":0, "content_index":0, "item_id":"msg_test", "sequence_number":1});
+        let bytes = Bytes::from(format!("data: {refusal}\n\n"));
+        let mut observed = Vec::new();
+        let mut events = Box::pin(tracked_events(
+            futures_util::stream::iter([Ok::<_, io::Error>(bytes)]),
+            |_| {},
+            |event| observed.push(event.clone()),
+        ));
+        let decoded = events.next().await.unwrap().unwrap();
+        assert_eq!(decoded.native, refusal);
+        drop(events);
+        assert_eq!(observed, [refusal]);
+    }
+
+    #[tokio::test]
     async fn failed_generation_records_reported_usage_once() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let callback = seen.clone();
         let body=futures_util::stream::iter([Ok::<_,io::Error>(Bytes::from_static(b"data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"))]);
-        let events: Vec<_> = tracked_events(body, move |u| callback.lock().unwrap().push(u))
-            .collect()
-            .await;
+        let events: Vec<_> =
+            tracked_events(body, move |u| callback.lock().unwrap().push(u), |_| {})
+                .collect()
+                .await;
         assert!(events.first().unwrap().is_err());
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
