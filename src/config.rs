@@ -35,6 +35,8 @@ pub struct Config {
     pub compatibility: crate::compatibility::Compatibility,
     pub stt_requests_per_minute: u32,
     pub stt_max_concurrent: usize,
+    /// Megabytes of request bodies that may be parsed and transformed at once.
+    pub body_budget_mb: usize,
 }
 
 impl Config {
@@ -113,6 +115,11 @@ impl Config {
                 4,
                 false,
             )),
+            body_budget_mb: usize::from(env_number::<u16>(
+                "CLAUDE_PROXY_BODY_BUDGET_MB",
+                64,
+                false,
+            )),
         }
     }
 }
@@ -127,6 +134,6 @@ where
             .ok()
             .and_then(|value| value.parse::<T>().ok())
             .filter(|value| allow_zero || *value != T::default())
-            .expect("Invalid STT limit environment variable: use a nonnegative integer rate and positive u16 concurrency"),
+            .expect("Invalid numeric limit (CLAUDE_PROXY_STT_*, CLAUDE_PROXY_BODY_BUDGET_MB): use a nonnegative STT rate and positive u16 concurrency/budget"),
     }
 }

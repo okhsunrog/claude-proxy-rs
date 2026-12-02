@@ -93,13 +93,23 @@ pub fn session_id(
         })
         .and_then(|m| m.get("content"));
     let mut hash = Sha256::new();
-    for part in [
-        device,
-        key,
-        &first.map(Value::to_string).unwrap_or_default(),
-    ] {
+    for part in [device, key] {
         hash.update(part.len().to_le_bytes());
         hash.update(part.as_bytes());
+    }
+    // Same bytes as hashing `first.map(Value::to_string).unwrap_or_default()`,
+    // without materializing a multi-megabyte paste or image as a String.
+    let mut counter = Counter(0);
+    if let Some(first) = first {
+        serde_json::to_writer(&mut counter, first).expect("counting cannot fail");
+    }
+    hash.update(counter.0.to_le_bytes());
+    if let Some(first) = first {
+        serde_json::to_writer(
+            std::io::BufWriter::with_capacity(8 * 1024, Digested(&mut hash)),
+            first,
+        )
+        .expect("hashing cannot fail");
     }
     let digest = hash.finalize();
     let mut bytes = [0u8; 16];
@@ -111,10 +121,70 @@ pub fn session_id(
     Uuid::from_bytes(bytes).to_string()
 }
 
+struct Counter(usize);
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Digested<'a>(&'a mut Sha256);
+impl std::io::Write for Digested<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn streamed_fallback_matches_serialized_first_message() {
+        fn reference(body: &Value, key: &str, device: &str) -> String {
+            let first = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|m| m["role"] == "user"))
+                .and_then(|m| m.get("content"));
+            let mut hash = Sha256::new();
+            for part in [
+                device,
+                key,
+                &first.map(Value::to_string).unwrap_or_default(),
+            ] {
+                hash.update(part.len().to_le_bytes());
+                hash.update(part.as_bytes());
+            }
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&hash.finalize()[..16]);
+            bytes[6] = (bytes[6] & 15) | 64;
+            bytes[8] = (bytes[8] & 63) | 128;
+            Uuid::from_bytes(bytes).to_string()
+        }
+        let headers = axum::http::HeaderMap::new();
+        for body in [
+            json!({}),
+            json!({"messages":[{"role":"user"}]}),
+            json!({"messages":[{"role":"user","content":null}]}),
+            json!({"messages":[{"role":"user","content":"esc\"aped 🦀 ".repeat(5000)}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi","n":1.5}]}]}),
+        ] {
+            assert_eq!(
+                session_id(&body, &headers, "key", "device"),
+                reference(&body, "key", "device")
+            );
+        }
+    }
     #[test]
     fn identity_survives_reload_and_rejects_corruption() {
         let root = std::env::temp_dir().join(format!("proxy-identity-{}", Uuid::new_v4()));

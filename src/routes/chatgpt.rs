@@ -1,7 +1,10 @@
 //! Single-account GPT inference over the subscription Responses endpoint.
 // JSON reads return Null for missing fields; writes below target validated or constructed objects.
 #![allow(clippy::indexing_slicing)]
-use crate::{AppState, error::ProxyError, refusal::RefusalLog, transforms::responses as compat};
+use crate::{
+    AppState, body_budget::BodyPermit, error::ProxyError, refusal::RefusalLog,
+    transforms::responses as compat,
+};
 use axum::{
     Json,
     body::Body,
@@ -39,21 +42,33 @@ fn error(protocol: Protocol, status: StatusCode, message: impl Into<String>) -> 
 
 pub async fn responses(
     State(state): State<Arc<AppState>>,
+    permit: BodyPermit,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    execute(state, headers, body, Protocol::Responses).await
+    execute(state, headers, body, permit, Protocol::Responses).await
 }
-pub async fn chat_completions(state: Arc<AppState>, headers: HeaderMap, body: Value) -> Response {
-    execute(state, headers, body, Protocol::ChatCompletions).await
+pub async fn chat_completions(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Value,
+    permit: BodyPermit,
+) -> Response {
+    execute(state, headers, body, permit, Protocol::ChatCompletions).await
 }
-pub async fn messages(state: Arc<AppState>, headers: HeaderMap, body: Value) -> Response {
-    execute(state, headers, body, Protocol::Messages).await
+pub async fn messages(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Value,
+    permit: BodyPermit,
+) -> Response {
+    execute(state, headers, body, permit, Protocol::Messages).await
 }
 async fn execute(
     state: Arc<AppState>,
     headers: HeaderMap,
     body: Value,
+    permit: BodyPermit,
     protocol: Protocol,
 ) -> Response {
     let Some(model) = body
@@ -135,7 +150,7 @@ async fn execute(
             );
         }
     };
-    let translated = match compat::prepare_request(protocol, &body, policy) {
+    let translated = match compat::prepare_request(protocol, body, policy) {
         Ok(t) => t,
         Err(e) => return error(protocol, StatusCode::BAD_REQUEST, e),
     };
@@ -161,6 +176,13 @@ async fn execute(
     if let Some(capture) = &capture {
         capture.write_prepared(&prepared, &[], false).await;
     }
+    // Serialize once and free the parsed body: the non-streaming path below
+    // consumes the whole upstream stream before returning.
+    let prepared = match serde_json::to_vec(&prepared) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    permit.release();
     let (mut token, mut account) = match state.chatgpt.credentials(None).await {
         Ok(c) => c,
         Err(e) => return error(protocol, StatusCode::SERVICE_UNAVAILABLE, e),
@@ -176,7 +198,8 @@ async fn execute(
             .header(header::ACCEPT, "text/event-stream")
             .header("session_id", uuid::Uuid::new_v4().to_string())
             .timeout(Duration::from_secs(600))
-            .json(&prepared);
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(prepared.clone());
         if let Some(account) = &account {
             request = request.header("ChatGPT-Account-Id", account);
         }

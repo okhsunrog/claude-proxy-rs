@@ -86,29 +86,52 @@ const CCH_MASK: u64 = 0xfffff;
 /// The input comes from our JSON serializer, so normalizing a Value preserves the
 /// ordering and escaping used in the final outgoing JSON.
 ///
-/// Memory matters here: bodies can be many megabytes and every inference request
-/// passes through. The body is parsed once, the checksum is streamed straight
-/// into the hasher through a normalizing view (no clone, no intermediate bytes),
-/// and unsigned bodies are returned without copying.
+/// Prefer [`sign`] on the request Value before serialization: it avoids parsing
+/// the body a second time. This byte-level form is kept for generic callers.
+/// Unsigned bodies are returned without copying.
 pub fn finalize(body: Bytes) -> Result<Bytes> {
     let mut value: Value = serde_json::from_slice(&body)?;
-    let Some(text) = value.pointer("/system/0/text").and_then(Value::as_str) else {
-        return Ok(body);
-    };
-    if !text.starts_with("x-anthropic-billing-header: ") {
+    if !sign(&mut value)? {
         return Ok(body);
     }
+    // The original bytes are no longer needed; release them before re-serializing.
+    let capacity = body.len() + 16;
+    drop(body);
+    let mut out = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut out, &value)?;
+    Ok(Bytes::from(out))
+}
+
+/// Only Messages inference bodies carry the CCH; count_tokens and others do not.
+pub fn applies_to(url: &reqwest::Url) -> bool {
+    url.path() == "/v1/messages"
+}
+
+/// Write the final-body CCH into `system[0].text` in place. Returns false, leaving
+/// the body untouched, when it has no billing marker to sign. The checksum covers
+/// exactly what `serde_json` will serialize, so sign after every other change.
+///
+/// Memory matters here: bodies can be many megabytes and every inference request
+/// passes through. The checksum is streamed straight into the hasher through a
+/// normalizing view, without cloning the body or buffering serialized bytes.
+pub fn sign(value: &mut Value) -> Result<bool> {
+    let Some(text) = value.pointer("/system/0/text").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    if !text.starts_with("x-anthropic-billing-header: ") {
+        return Ok(false);
+    }
     let Some(entrypoint) = text.find("cc_entrypoint=") else {
-        return Ok(body);
+        return Ok(false);
     };
     let Some(end) = text.get(entrypoint..).and_then(|s| s.find(';')) else {
-        return Ok(body);
+        return Ok(false);
     };
     let mut billing = text.to_owned();
     let offset = if let Some(start) = billing.find("; cch=") {
         let digits = start + "; cch=".len();
         let Some(end) = billing.get(digits..).and_then(|s| s.find(';')) else {
-            return Ok(body);
+            return Ok(false);
         };
         billing.replace_range(digits..digits + end, "00000");
         digits
@@ -117,9 +140,6 @@ pub fn finalize(body: Bytes) -> Result<Bytes> {
         billing.insert_str(insert, " cch=00000;");
         insert + " cch=".len()
     };
-    // The original bytes are no longer needed; release them before re-serializing.
-    let capacity = body.len() + 16;
-    drop(body);
     let slot = value
         .pointer_mut("/system/0/text")
         .context("Missing billing block")?;
@@ -127,7 +147,7 @@ pub fn finalize(body: Bytes) -> Result<Bytes> {
     let mut hasher = HashWriter(Xxh64::new(CCH_SEED));
     serde_json::to_writer(
         std::io::BufWriter::with_capacity(8 * 1024, &mut hasher),
-        &Normalized(&value),
+        &Normalized(value),
     )?;
     let checksum = format!("{:05x}", hasher.0.digest() & CCH_MASK);
     let slot = value
@@ -136,9 +156,7 @@ pub fn finalize(body: Bytes) -> Result<Bytes> {
     if let Value::String(billing) = slot {
         billing.replace_range(offset..offset + 5, &checksum);
     }
-    let mut out = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut out, &value)?;
-    Ok(Bytes::from(out))
+    Ok(true)
 }
 
 struct HashWriter(Xxh64);
@@ -276,6 +294,21 @@ mod tests {
         assert_ne!(checksum(&body), identity);
         let once = finalize(serde_json::to_vec(&body).unwrap().into()).unwrap();
         assert_eq!(finalize(once.clone()).unwrap(), once);
+    }
+
+    #[test]
+    fn signing_the_value_matches_finalizing_its_bytes() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../fixtures/claude-2.1.326-macos-x64-cch.json"
+        ))
+        .unwrap();
+        body["messages"][0]["content"] = json!("changed so the stored CCH is stale");
+        let finalized = finalize(serde_json::to_vec(&body).unwrap().into()).unwrap();
+        assert!(sign(&mut body).unwrap());
+        assert_eq!(serde_json::to_vec(&body).unwrap(), finalized);
+        let mut unsigned = json!({"messages": []});
+        assert!(!sign(&mut unsigned).unwrap());
+        assert_eq!(unsigned, json!({"messages": []}));
     }
 
     #[test]

@@ -79,6 +79,64 @@ fn tls_options() -> TlsOptions {
         .build()
 }
 
+/// A serialized, finalized inference body plus the few fields request headers
+/// are derived from. Building one consumes the parsed JSON, so the (much larger)
+/// `Value` is freed before the proxy waits on upstream, and 401/429 retries
+/// resend the same refcounted bytes instead of re-serializing.
+pub struct Outgoing {
+    bytes: bytes::Bytes,
+    /// Pass to `build_anthropic_request` in place of the full body.
+    pub header_view: serde_json::Value,
+    finalized: bool,
+}
+
+impl Outgoing {
+    pub fn new(mut body: serde_json::Value, url: &str) -> Result<Self> {
+        use serde_json::{Map, Value, json};
+        let finalized = crate::transforms::billing::applies_to(
+            &reqwest::Url::parse(url).context("Invalid inference URL")?,
+        );
+        // Exactly the fields `build_anthropic_request` reads, taken before signing.
+        let mut view = Map::new();
+        if let Some(model) = body.get("model") {
+            view.insert("model".into(), model.clone());
+        }
+        if let Some(user) = body.pointer("/metadata/user_id") {
+            view.insert("metadata".into(), json!({ "user_id": user }));
+        }
+        if let Some(text) = body.pointer("/system/0/text") {
+            view.insert("system".into(), json!([{ "text": text }]));
+        }
+        if finalized {
+            crate::transforms::billing::sign(&mut body)?;
+        }
+        // Size exactly: `to_vec` grows by doubling and `Bytes` keeps the slack
+        // for as long as the request (and its retries) is in flight.
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &body)?;
+        let mut bytes = Vec::with_capacity(counter.0);
+        serde_json::to_writer(&mut bytes, &body)?;
+        drop(body);
+        let bytes = bytes.into();
+        Ok(Self {
+            bytes,
+            header_view: Value::Object(view),
+            finalized,
+        })
+    }
+}
+
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct AnthropicTransport {
     client: wreq::Client,
 }
@@ -161,6 +219,8 @@ impl AnthropicTransport {
 
     /// Keep existing response/streaming handlers while using the dedicated TLS
     /// connection for inference. The streaming body is never buffered here.
+    /// Messages bodies are finalized from bytes here; route handlers should
+    /// prefer [`Self::send_outgoing`], which avoids parsing the body again.
     pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let mut request = request.build()?;
         // Take ownership of the body so the original buffer is released as soon
@@ -172,11 +232,35 @@ impl AnthropicTransport {
             ),
             None => bytes::Bytes::new(),
         };
-        let body = if request.url().path() == "/v1/messages" {
+        let body = if crate::transforms::billing::applies_to(request.url()) {
             crate::transforms::billing::finalize(body)?
         } else {
             body
         };
+        self.dispatch(request, body).await
+    }
+
+    /// Send a body already finalized by [`Outgoing::new`]. Any body set on the
+    /// builder is discarded; the shared bytes are reused across retries.
+    pub async fn send_outgoing(
+        &self,
+        request: reqwest::RequestBuilder,
+        outgoing: &Outgoing,
+    ) -> Result<reqwest::Response> {
+        let mut request = request.build()?;
+        anyhow::ensure!(
+            outgoing.finalized == crate::transforms::billing::applies_to(request.url()),
+            "Outgoing body was prepared for a different endpoint"
+        );
+        request.body_mut().take();
+        self.dispatch(request, outgoing.bytes.clone()).await
+    }
+
+    async fn dispatch(
+        &self,
+        request: reqwest::Request,
+        body: bytes::Bytes,
+    ) -> Result<reqwest::Response> {
         let mut headers = request.headers().clone();
         // Adding a CCH field can change the body length. Let the transport
         // calculate framing from the finalized bytes, including on retries.
@@ -382,6 +466,72 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 429);
         assert_eq!(requests.lock().await.len(), 3);
+        server.abort();
+    }
+
+    /// Route handlers moved from `send(builder.json(&body))` to `Outgoing`;
+    /// the wire request must be unchanged, for signed and unsigned endpoints.
+    #[tokio::test]
+    async fn outgoing_sends_the_same_request_as_json_finalization() {
+        use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
+        type Captured = std::sync::Arc<tokio::sync::Mutex<Vec<(HeaderMap, Bytes)>>>;
+        let captured = Captured::default();
+        let handler = |State(captured): State<Captured>, headers: HeaderMap, body: Bytes| async move {
+            captured.lock().await.push((headers, body));
+            "{}"
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/messages", post(handler))
+            .route("/v1/messages/count_tokens", post(handler))
+            .with_state(captured.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let transport = AnthropicTransport::build(true).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut body: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-2.1.326-macos-x64-cch.json"))
+                .unwrap();
+        // Make the stored CCH stale so both paths must actually re-sign.
+        body["messages"][0]["content"] = serde_json::json!("a different prompt");
+        let betas = vec!["extra-beta".to_owned()];
+        let build = |url: &str, view: &serde_json::Value| {
+            crate::routes::auth::build_anthropic_request(
+                &client,
+                url,
+                "token",
+                Some(&betas),
+                "session",
+                view,
+                None,
+            )
+        };
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let url = format!("http://{address}{path}");
+            transport
+                .send(build(&url, &body).json(&body))
+                .await
+                .unwrap();
+            let outgoing = Outgoing::new(body.clone(), &url).unwrap();
+            transport
+                .send_outgoing(build(&url, &outgoing.header_view), &outgoing)
+                .await
+                .unwrap();
+            let mut requests = captured.lock().await;
+            let (new, old) = (requests.pop().unwrap(), requests.pop().unwrap());
+            assert_eq!(old.1, new.1, "{path} body");
+            let strip = |mut headers: HeaderMap| {
+                headers.remove("x-client-request-id");
+                headers
+            };
+            assert_eq!(strip(old.0), strip(new.0), "{path} headers");
+        }
+        let signed = Outgoing::new(body, &format!("http://{address}/v1/messages")).unwrap();
+        let wrong = format!("http://{address}/v1/messages/count_tokens");
+        transport
+            .send_outgoing(build(&wrong, &signed.header_view), &signed)
+            .await
+            .unwrap_err();
         server.abort();
     }
 

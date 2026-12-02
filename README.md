@@ -77,6 +77,7 @@ Environment variables are loaded from `.env` or the environment.
 | `CLAUDE_PROXY_CORS_ORIGINS` | `localhost` | CORS: `localhost`, `*`, or comma-separated origins |
 | `CLAUDE_PROXY_CLOAK_MODE` | `auto` | Cloaking: `always`, `never`, `auto` (skips cloaking for Claude Code clients) |
 | `CLAUDE_PROXY_CAPTURE_DIR` | *(unset)* | Optional directory for redacted request/response captures. Enable only for debugging. |
+| `CLAUDE_PROXY_BODY_BUDGET_MB` | `64` | Megabytes of inference request bodies (by `Content-Length`) parsed and transformed at once. Others wait; a larger single body runs alone. Parsed JSON costs up to ~4× its size, so keep budget × 5 under the service memory limit. Released before waiting on upstream. |
 
 Admin sessions use HttpOnly cookies with a 30-day sliding expiration. Basic Auth is also accepted.
 

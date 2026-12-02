@@ -52,13 +52,12 @@ pub fn prepare(mut body: Value) -> Validation<Value> {
 /// The caller explicitly chooses whether documented lossy controls may be ignored.
 pub fn prepare_request(
     source: llm_relay::protocol::Protocol,
-    body: &Value,
+    mut body: Value,
     policy: llm_relay::protocol::Policy,
 ) -> Result<llm_relay::protocol::Translation, String> {
     use llm_relay::protocol::{Diagnostic, Protocol, translate_request};
     // Messages context editing is a server-side provider capability. The
     // subscription backend cannot perform it; retain the full supplied history.
-    let mut body = body.clone();
     let context_management = if source == Protocol::Messages {
         body.as_object_mut()
             .and_then(|object| object.remove("context_management"))
@@ -71,6 +70,8 @@ pub fn prepare_request(
         false
     };
     let mut translated = translate_request(source, Protocol::Responses, &body)?;
+    // The translation is a full copy; free the source before further work.
+    drop(body);
     if inline_system {
         translated.diagnostics.push(Diagnostic {
             field: "messages.system".into(),
@@ -181,7 +182,7 @@ mod tests {
             (Protocol::ChatCompletions, chat),
             (Protocol::Responses, native),
         ] {
-            let prepared = prepare_request(protocol, &body, Policy::Strict).unwrap();
+            let prepared = prepare_request(protocol, body.clone(), Policy::Strict).unwrap();
             // Exercise serialization to the upstream HTTP request as well.
             let wire = serde_json::to_vec(&prepared.body).unwrap();
             let upstream: Value = serde_json::from_slice(&wire).unwrap();
@@ -208,12 +209,12 @@ mod tests {
     #[test]
     fn required_messages_limit_is_reported_or_rejected() {
         let body = json!({"model":"gpt-test","max_tokens":128,"messages":[{"role":"user","content":"Hi"}]});
-        let result = prepare_request(Protocol::Messages, &body, Policy::Compatible).unwrap();
+        let result = prepare_request(Protocol::Messages, body.clone(), Policy::Compatible).unwrap();
         assert_eq!(result.diagnostics[0].field, "max_output_tokens");
         assert!(result.body.get("max_output_tokens").is_none());
         assert_eq!(result.body["stream"], true);
         assert_eq!(result.body["store"], false);
-        prepare_request(Protocol::Messages, &body, Policy::Strict).unwrap_err();
+        prepare_request(Protocol::Messages, body.clone(), Policy::Strict).unwrap_err();
     }
 
     #[test]
@@ -225,7 +226,8 @@ mod tests {
             "output_config": {"effort":"high"},
             "context_management": {"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}
         });
-        let converted = prepare_request(Protocol::Messages, &body, Policy::Compatible).unwrap();
+        let converted =
+            prepare_request(Protocol::Messages, body.clone(), Policy::Compatible).unwrap();
         assert!(converted.body.get("context_management").is_none());
         assert_eq!(
             converted.body["input"][0]["content"][0]["text"],
@@ -238,7 +240,7 @@ mod tests {
                 .iter()
                 .any(|d| d.field == "context_management")
         );
-        let error = prepare_request(Protocol::Messages, &body, Policy::Strict).unwrap_err();
+        let error = prepare_request(Protocol::Messages, body.clone(), Policy::Strict).unwrap_err();
         assert!(error.contains("context_management"));
         assert!(body.get("context_management").is_some());
     }
@@ -250,7 +252,8 @@ mod tests {
             {"role":"system", "content":[{"type":"text", "text":"Environment", "cache_control":{"type":"ephemeral"}}]},
             {"role":"system", "content":"Additional instruction"}
         ]});
-        let converted = prepare_request(Protocol::Messages, &body, Policy::Compatible).unwrap();
+        let converted =
+            prepare_request(Protocol::Messages, body.clone(), Policy::Compatible).unwrap();
         assert_eq!(converted.body["input"][0]["role"], "developer");
         assert_eq!(
             converted.body["input"][0]["content"][0]["text"],
@@ -271,9 +274,9 @@ mod tests {
                 .iter()
                 .any(|d| d.field == "messages.system")
         );
-        prepare_request(Protocol::Messages, &body, Policy::Strict).unwrap_err();
+        prepare_request(Protocol::Messages, body.clone(), Policy::Strict).unwrap_err();
         let bad = json!({"model":"gpt-test","messages":[{"role":"system","content":[{"type":"tool_use"}]}]});
-        prepare_request(Protocol::Messages, &bad, Policy::Compatible).unwrap_err();
+        prepare_request(Protocol::Messages, bad.clone(), Policy::Compatible).unwrap_err();
     }
 
     #[test]
@@ -292,7 +295,7 @@ mod tests {
             };
             for policy in [Policy::Strict, Policy::Compatible] {
                 assert!(
-                    prepare_request(Protocol::Responses, &body, policy).is_err(),
+                    prepare_request(Protocol::Responses, body.clone(), policy).is_err(),
                     "{field}"
                 );
             }

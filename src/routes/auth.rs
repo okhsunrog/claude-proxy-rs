@@ -246,6 +246,53 @@ fn build_beta_header(extras: &[String]) -> String {
     result
 }
 
+/// Send a prepared inference body. On 401, force-refresh the OAuth token and
+/// retry once with the same bytes. This handles server-side token revocation
+/// (e.g. password change) without waiting for local expiry.
+pub async fn send_with_reauth(
+    state: &AppState,
+    token: &str,
+    url: &str,
+    outgoing: &crate::anthropic_transport::Outgoing,
+    betas: &[String],
+    session_id: &str,
+    client_headers: &HeaderMap,
+) -> Result<reqwest::Response, ProxyError> {
+    let build = |token: &str| {
+        build_anthropic_request(
+            &state.http_client,
+            url,
+            token,
+            Some(betas),
+            session_id,
+            &outgoing.header_view,
+            Some(client_headers),
+        )
+    };
+    let response = state
+        .anthropic_transport
+        .send_outgoing(build(token), outgoing)
+        .await
+        .map_err(|e| ProxyError::AnthropicApiError(format!("Failed to contact Anthropic: {e}")))?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    tracing::info!("Anthropic returned 401, force-refreshing OAuth token and retrying");
+    let token = state
+        .oauth
+        .force_refresh()
+        .await
+        .map_err(ProxyError::OAuthError)?
+        .ok_or(ProxyError::NoAuthConfigured)?;
+    state
+        .anthropic_transport
+        .send_outgoing(build(&token), outgoing)
+        .await
+        .map_err(|e| {
+            ProxyError::AnthropicApiError(format!("Failed to contact Anthropic on retry: {e}"))
+        })
+}
+
 /// Build a request to the Anthropic API with OAuth headers.
 ///
 /// Headers follow local Claude Code 2.1.326 print-mode captures.

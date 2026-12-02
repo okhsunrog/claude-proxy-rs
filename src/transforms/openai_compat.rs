@@ -57,6 +57,8 @@ pub fn transform_openai_request(mut req: Value) -> Result<Value, String> {
     // Core conversion: messages, system, tools, model, temperature, max_tokens
     let translated = translate_request(Protocol::ChatCompletions, Protocol::Messages, &req)?
         .enforce(llm_relay::Policy::Compatible)?;
+    // The translation is a full copy; free the source before further work.
+    drop(req);
     for diagnostic in &translated.diagnostics {
         tracing::debug!(field=%diagnostic.field, reason=%diagnostic.reason, "Applied protocol approximation");
     }

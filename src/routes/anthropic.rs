@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::{Value, from_str};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::AppState;
 use crate::auth::usage::usage_from_json;
@@ -16,10 +16,15 @@ use crate::error::ProxyError;
 use crate::refusal::RefusalLog;
 use crate::transforms::{restore_response_tool_names, stream_restore_native_tool_names_with_usage};
 
-use super::auth::{authenticate_anthropic, build_anthropic_request, extract_client_betas};
+use super::auth::{
+    authenticate_anthropic, build_anthropic_request, extract_client_betas, send_with_reauth,
+};
+use crate::anthropic_transport::Outgoing;
+use crate::body_budget::BodyPermit;
 
 pub async fn messages(
     State(state): State<Arc<AppState>>,
+    permit: BodyPermit,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -28,7 +33,7 @@ pub async fn messages(
         .and_then(Value::as_str)
         .is_some_and(super::chatgpt::is_model)
     {
-        return super::chatgpt::messages(state, headers, body).await;
+        return super::chatgpt::messages(state, headers, body, permit).await;
     }
     let model = body
         .get("model")
@@ -128,7 +133,7 @@ pub async fn messages(
             prepared.betas.push(beta);
         }
     }
-    let tool_name_map = prepared.tool_name_map.clone();
+    let tool_name_map = prepared.tool_name_map;
     let thread_turn = thread_mode.map(|_| crate::thread_state::Turn {
         store: state.threads.clone(),
         scope,
@@ -150,67 +155,30 @@ pub async fn messages(
         debug!(model = %model, stream = %stream, "Forwarding to Anthropic with body keys: {keys:?}");
     }
 
-    let req_builder = build_anthropic_request(
-        &state.http_client,
-        &state.inference_url,
+    // Serialize once and free the parsed body before waiting on upstream.
+    let outgoing = match Outgoing::new(prepared.body, &state.inference_url) {
+        Ok(outgoing) => outgoing,
+        Err(e) => return ProxyError::ParseError(e.to_string()).to_anthropic_response(),
+    };
+    permit.release();
+    let betas = prepared.betas;
+
+    let response = match send_with_reauth(
+        &state,
         &auth.token,
-        Some(&prepared.betas),
+        &state.inference_url,
+        &outgoing,
+        &betas,
         &session_id,
-        &prepared.body,
-        Some(&headers),
-    );
-
-    let response: reqwest::Response = match state
-        .anthropic_transport
-        .send(req_builder.json(&prepared.body))
-        .await
+        &headers,
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            return ProxyError::AnthropicApiError(format!("Failed to contact Anthropic: {}", e))
-                .to_anthropic_response();
-        }
+        Ok(response) => response,
+        Err(e) => return e.to_anthropic_response(),
     };
-
-    // On 401, force-refresh the OAuth token and retry once. This handles server-side
-    // token revocation (e.g. password change) without waiting for local expiry.
-    let response = if response.status() == StatusCode::UNAUTHORIZED {
-        info!("Anthropic returned 401, force-refreshing OAuth token and retrying");
-        let new_token = match state.oauth.force_refresh().await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                return ProxyError::NoAuthConfigured.to_anthropic_response();
-            }
-            Err(e) => {
-                return ProxyError::OAuthError(e).to_anthropic_response();
-            }
-        };
-        let retry_builder = build_anthropic_request(
-            &state.http_client,
-            &state.inference_url,
-            &new_token,
-            Some(&prepared.betas),
-            &session_id,
-            &prepared.body,
-            Some(&headers),
-        );
-        match state
-            .anthropic_transport
-            .send(retry_builder.json(&prepared.body))
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return ProxyError::AnthropicApiError(format!(
-                    "Failed to contact Anthropic on retry: {}",
-                    e
-                ))
-                .to_anthropic_response();
-            }
-        }
-    } else {
-        response
-    };
+    // Upstream has the request; non-streaming responses may take minutes.
+    drop(outgoing);
 
     if !response.status().is_success() {
         let status = response.status();
@@ -296,6 +264,7 @@ pub async fn messages(
                     .to_anthropic_response();
             }
         };
+        drop(text);
 
         refusals.anthropic_message(&json_response);
 
@@ -327,6 +296,7 @@ pub async fn messages(
 
 pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
+    permit: BodyPermit,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -372,19 +342,24 @@ pub async fn count_tokens(
             .await;
     }
 
+    let outgoing = match Outgoing::new(prepared.body, &state.count_tokens_url) {
+        Ok(outgoing) => outgoing,
+        Err(e) => return ProxyError::ParseError(e.to_string()).to_anthropic_response(),
+    };
+    permit.release();
     let req_builder = build_anthropic_request(
         &state.http_client,
         &state.count_tokens_url,
         &auth.token,
         Some(&prepared.betas),
         &session_id,
-        &prepared.body,
+        &outgoing.header_view,
         Some(&headers),
     );
 
     let response: reqwest::Response = match state
         .anthropic_transport
-        .send(req_builder.json(&prepared.body))
+        .send_outgoing(req_builder, &outgoing)
         .await
     {
         Ok(r) => r,

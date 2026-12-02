@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::{Value, from_str, json};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::warn;
 
 use llm_relay::wire::anthropic::MessagesResponse;
 
@@ -19,7 +19,9 @@ use crate::transforms::{
     stream_anthropic_to_openai_with_usage, transform_openai_request, transform_openai_response,
 };
 
-use super::auth::{authenticate_openai, build_anthropic_request};
+use super::auth::{authenticate_openai, send_with_reauth};
+use crate::anthropic_transport::Outgoing;
+use crate::body_budget::BodyPermit;
 
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     let model_ids = match state.models.list_enabled_ids().await {
@@ -48,6 +50,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
 
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    permit: BodyPermit,
     headers: HeaderMap,
     Json(raw_body): Json<Value>,
 ) -> Response {
@@ -56,7 +59,7 @@ pub async fn chat_completions(
         .and_then(Value::as_str)
         .is_some_and(super::chatgpt::is_model)
     {
-        return super::chatgpt::chat_completions(state, headers, raw_body).await;
+        return super::chatgpt::chat_completions(state, headers, raw_body, permit).await;
     }
 
     let model_name = raw_body
@@ -125,67 +128,28 @@ pub async fn chat_completions(
             .await;
     }
 
-    let req_builder = build_anthropic_request(
-        &state.http_client,
-        &state.inference_url,
+    // Serialize once and free the parsed body before waiting on upstream.
+    let outgoing = match Outgoing::new(prepared.body, &state.inference_url) {
+        Ok(outgoing) => outgoing,
+        Err(e) => return ProxyError::ParseError(e.to_string()).to_openai_response(),
+    };
+    permit.release();
+    let response = match send_with_reauth(
+        &state,
         &auth.token,
-        Some(&prepared.betas),
+        &state.inference_url,
+        &outgoing,
+        &prepared.betas,
         &session_id,
-        &prepared.body,
-        Some(&headers),
-    );
-
-    let response: reqwest::Response = match state
-        .anthropic_transport
-        .send(req_builder.json(&prepared.body))
-        .await
+        &headers,
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            return ProxyError::AnthropicApiError(format!("Failed to contact Anthropic: {}", e))
-                .to_openai_response();
-        }
+        Ok(response) => response,
+        Err(e) => return e.to_openai_response(),
     };
-
-    // On 401, force-refresh the OAuth token and retry once. This handles server-side
-    // token revocation (e.g. password change) without waiting for local expiry.
-    let response = if response.status() == StatusCode::UNAUTHORIZED {
-        info!("Anthropic returned 401, force-refreshing OAuth token and retrying");
-        let new_token = match state.oauth.force_refresh().await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                return ProxyError::NoAuthConfigured.to_openai_response();
-            }
-            Err(e) => {
-                return ProxyError::OAuthError(e).to_openai_response();
-            }
-        };
-        let retry_builder = build_anthropic_request(
-            &state.http_client,
-            &state.inference_url,
-            &new_token,
-            Some(&prepared.betas),
-            &session_id,
-            &prepared.body,
-            Some(&headers),
-        );
-        match state
-            .anthropic_transport
-            .send(retry_builder.json(&prepared.body))
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return ProxyError::AnthropicApiError(format!(
-                    "Failed to contact Anthropic on retry: {}",
-                    e
-                ))
-                .to_openai_response();
-            }
-        }
-    } else {
-        response
-    };
+    // Upstream has the request; non-streaming responses may take minutes.
+    drop(outgoing);
 
     if !response.status().is_success() {
         let status = response.status();
@@ -262,6 +226,7 @@ pub async fn chat_completions(
             refusals.anthropic_message(&raw);
             serde_json::from_value::<MessagesResponse>(raw)
         });
+        drop(text);
         let anthropic_response = match response {
             Ok(r) => r,
             Err(e) => {

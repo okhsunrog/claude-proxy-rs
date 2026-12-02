@@ -1,6 +1,7 @@
 mod admin_session;
 mod anthropic_transport;
 mod auth;
+mod body_budget;
 mod capture;
 mod compatibility;
 #[cfg(test)]
@@ -51,6 +52,9 @@ pub const GIT_HASH: &str = env!("GIT_HASH");
 pub const BUILD_TIME: &str = env!("BUILD_TIME");
 
 use crate::routes::{admin, anthropic, health, openai, user_usage};
+
+/// Largest accepted request body (transcription uploads have their own limit).
+const BODY_LIMIT: usize = 100 * 1024 * 1024;
 
 pub struct AppState {
     pub auth_store: Arc<AuthStore>,
@@ -245,6 +249,14 @@ async fn main() -> Result<()> {
 
     let chatgpt = auth::chatgpt::ChatGptAuth::new(http_client.clone(), auth_store.clone());
     info!(
+        megabytes = config.body_budget_mb,
+        "Concurrent request body parsing budget"
+    );
+    let body_budget = Arc::new(body_budget::BodyBudget::new(
+        config.body_budget_mb * 1024 * 1024,
+        BODY_LIMIT,
+    ));
+    info!(
         requests_per_minute = config.stt_requests_per_minute,
         max_concurrent = config.stt_max_concurrent,
         "Transcription limits (rate 0 = unlimited)"
@@ -361,11 +373,19 @@ async fn main() -> Result<()> {
                 routes::transcription::UPLOAD_LIMIT + 64 * 1024,
             )),
         )
-        .route("/responses", post(routes::chatgpt::responses))
-        .route("/chat/completions", post(openai::chat_completions))
         .route("/models", get(openai::list_models))
-        .route("/messages", post(anthropic::messages))
-        .route("/messages/count_tokens", post(anthropic::count_tokens));
+        .merge(
+            // JSON inference bodies share one parsing budget (see body_budget).
+            Router::new()
+                .route("/responses", post(routes::chatgpt::responses))
+                .route("/chat/completions", post(openai::chat_completions))
+                .route("/messages", post(anthropic::messages))
+                .route("/messages/count_tokens", post(anthropic::count_tokens))
+                .route_layer(middleware::from_fn_with_state(
+                    body_budget,
+                    body_budget::middleware,
+                )),
+        );
 
     let app = NormalizePath::trim_trailing_slash(
         Router::new()
@@ -374,7 +394,7 @@ async fn main() -> Result<()> {
             .nest("/admin", admin_routes)
             .nest("/v1", api_routes)
             .layer(cors)
-            .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100 MB
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(state),
     );
 

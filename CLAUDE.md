@@ -64,7 +64,7 @@ Schema setup is managed by sqlx migrations in `migrations/`. Key points:
   - `models.rs` — Dynamic model management (CRUD), pricing (input/output/cache_read/cache_write in $/MTok)
   - `storage.rs` — Auth credential persistence in PostgreSQL
   - `usage.rs` — Token usage tracking, cost calculation in microdollars (1 USD = 1,000,000 microdollars)
-- **`src/config.rs`** — Environment variable config (`CLAUDE_PROXY_HOST`, `CLAUDE_PROXY_PORT`, `CLAUDE_PROXY_DATABASE_URL`/`DATABASE_URL`, `CLAUDE_PROXY_ADMIN_USERNAME`, `CLAUDE_PROXY_ADMIN_PASSWORD`, `CLAUDE_PROXY_CORS_ORIGINS`)
+- **`src/config.rs`** — Environment variable config (`CLAUDE_PROXY_HOST`, `CLAUDE_PROXY_PORT`, `CLAUDE_PROXY_DATABASE_URL`/`DATABASE_URL`, `CLAUDE_PROXY_ADMIN_USERNAME`, `CLAUDE_PROXY_ADMIN_PASSWORD`, `CLAUDE_PROXY_CORS_ORIGINS`, `CLAUDE_PROXY_BODY_BUDGET_MB`)
 - **`src/constants.rs`** — API URLs, seed model list with pricing, beta headers, output token limits
 - **`src/db.rs`** — PostgreSQL pool initialization, migration runner, and seed data setup
 - **`src/error.rs`** — `ProxyError` enum with OpenAI and Anthropic error response formats
