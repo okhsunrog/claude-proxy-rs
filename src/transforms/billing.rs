@@ -4,9 +4,15 @@
 //! Algorithm reference: CLIProxyAPI 7df56074, claude_signing.go (MIT notice in
 //! licenses/CLIProxyAPI.txt). This checksum is not an authentication credential.
 use anyhow::{Context, Result};
+use bytes::Bytes;
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use xxhash_rust::xxh64::Xxh64;
 
 use crate::constants::CAPTURED_CLAUDE_CODE_VERSION;
 
@@ -79,25 +85,30 @@ const CCH_MASK: u64 = 0xfffff;
 /// Recompute after account identity, prompts, tools and caching have been changed.
 /// The input comes from our JSON serializer, so normalizing a Value preserves the
 /// ordering and escaping used in the final outgoing JSON.
-pub fn finalize(body: &[u8]) -> Result<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(body)?;
+///
+/// Memory matters here: bodies can be many megabytes and every inference request
+/// passes through. The body is parsed once, the checksum is streamed straight
+/// into the hasher through a normalizing view (no clone, no intermediate bytes),
+/// and unsigned bodies are returned without copying.
+pub fn finalize(body: Bytes) -> Result<Bytes> {
+    let mut value: Value = serde_json::from_slice(&body)?;
     let Some(text) = value.pointer("/system/0/text").and_then(Value::as_str) else {
-        return Ok(body.to_vec());
+        return Ok(body);
     };
     if !text.starts_with("x-anthropic-billing-header: ") {
-        return Ok(body.to_vec());
+        return Ok(body);
     }
     let Some(entrypoint) = text.find("cc_entrypoint=") else {
-        return Ok(body.to_vec());
+        return Ok(body);
     };
     let Some(end) = text.get(entrypoint..).and_then(|s| s.find(';')) else {
-        return Ok(body.to_vec());
+        return Ok(body);
     };
     let mut billing = text.to_owned();
     let offset = if let Some(start) = billing.find("; cch=") {
         let digits = start + "; cch=".len();
         let Some(end) = billing.get(digits..).and_then(|s| s.find(';')) else {
-            return Ok(body.to_vec());
+            return Ok(body);
         };
         billing.replace_range(digits..digits + end, "00000");
         digits
@@ -106,45 +117,75 @@ pub fn finalize(body: &[u8]) -> Result<Vec<u8>> {
         billing.insert_str(insert, " cch=00000;");
         insert + " cch=".len()
     };
-    *value
+    // The original bytes are no longer needed; release them before re-serializing.
+    let capacity = body.len() + 16;
+    drop(body);
+    let slot = value
         .pointer_mut("/system/0/text")
-        .context("Missing billing block")? = Value::String(billing.clone());
-    let mut normalized = value.clone();
-    normalize(&mut normalized);
-    let bytes = serde_json::to_vec(&normalized)?;
-    let checksum = format!(
-        "{:05x}",
-        xxhash_rust::xxh64::xxh64(&bytes, CCH_SEED) & CCH_MASK
-    );
-    billing.replace_range(offset..offset + 5, &checksum);
-    *value
+        .context("Missing billing block")?;
+    *slot = Value::String(billing);
+    let mut hasher = HashWriter(Xxh64::new(CCH_SEED));
+    serde_json::to_writer(
+        std::io::BufWriter::with_capacity(8 * 1024, &mut hasher),
+        &Normalized(&value),
+    )?;
+    let checksum = format!("{:05x}", hasher.0.digest() & CCH_MASK);
+    let slot = value
         .pointer_mut("/system/0/text")
-        .context("Missing billing block")? = Value::String(billing);
-    Ok(serde_json::to_vec(&value)?)
+        .context("Missing billing block")?;
+    if let Value::String(billing) = slot {
+        billing.replace_range(offset..offset + 5, &checksum);
+    }
+    let mut out = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut out, &value)?;
+    Ok(Bytes::from(out))
+}
+
+struct HashWriter(Xxh64);
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 // Mirror the captured client's recursive normalization. Dispatch model/token
 // fields are excluded, while identity, prompts and tools remain checksummed.
 // Do not sort object keys: serde_json/preserve_order retains serialization order.
-fn normalize(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            object.retain(|key, _| {
-                !matches!(
-                    key.as_str(),
-                    "max_tokens" | "fallbacks" | "fallback_credit_token"
-                )
-            });
-            for (key, value) in object {
-                if key == "model" && value.is_string() {
-                    *value = Value::String(String::new());
-                } else {
-                    normalize(value);
+// Serializes exactly like `serde_json::to_vec` of a normalized clone would.
+struct Normalized<'a>(&'a Value);
+
+fn excluded(key: &str) -> bool {
+    matches!(key, "max_tokens" | "fallbacks" | "fallback_credit_token")
+}
+
+impl Serialize for Normalized<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(object) => {
+                let len = object.keys().filter(|key| !excluded(key)).count();
+                let mut map = serializer.serialize_map(Some(len))?;
+                for (key, value) in object.iter().filter(|(key, _)| !excluded(key)) {
+                    if key == "model" && value.is_string() {
+                        map.serialize_entry(key, "")?;
+                    } else {
+                        map.serialize_entry(key, &Normalized(value))?;
+                    }
                 }
+                map.end()
             }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&Normalized(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
         }
-        Value::Array(items) => items.iter_mut().for_each(normalize),
-        _ => {}
     }
 }
 
@@ -189,7 +230,8 @@ mod tests {
 
     fn checksum(body: &Value) -> String {
         let out: Value =
-            serde_json::from_slice(&finalize(&serde_json::to_vec(body).unwrap()).unwrap()).unwrap();
+            serde_json::from_slice(&finalize(serde_json::to_vec(body).unwrap().into()).unwrap())
+                .unwrap();
         out["system"][0]["text"]
             .as_str()
             .unwrap()
@@ -208,7 +250,7 @@ mod tests {
         ))
         .unwrap();
         let actual: Value =
-            serde_json::from_slice(&finalize(&serde_json::to_vec(&body).unwrap()).unwrap())
+            serde_json::from_slice(&finalize(serde_json::to_vec(&body).unwrap().into()).unwrap())
                 .unwrap();
         assert_eq!(actual, body);
     }
@@ -232,13 +274,65 @@ mod tests {
         let identity = checksum(&body);
         body["messages"][0]["content"] = "changed".into();
         assert_ne!(checksum(&body), identity);
-        let once = finalize(&serde_json::to_vec(&body).unwrap()).unwrap();
-        assert_eq!(finalize(&once).unwrap(), once);
+        let once = finalize(serde_json::to_vec(&body).unwrap().into()).unwrap();
+        assert_eq!(finalize(once.clone()).unwrap(), once);
     }
 
     #[test]
     fn leaves_unsigned_payloads_and_lookalike_user_text_alone() {
-        let body = br#"{ "messages": [{"role":"user","content":"cch=12345;"}] }"#;
-        assert_eq!(finalize(body).unwrap(), body);
+        let body =
+            Bytes::from_static(br#"{ "messages": [{"role":"user","content":"cch=12345;"}] }"#);
+        let out = finalize(body.clone()).unwrap();
+        assert_eq!(out, body);
+        // Unsigned bodies are passed through without copying.
+        assert_eq!(out.as_ptr(), body.as_ptr());
+    }
+
+    /// The reference normalization the streaming view must reproduce byte-for-byte.
+    fn normalize(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                object.retain(|key, _| !excluded(key));
+                for (key, value) in object {
+                    if key == "model" && value.is_string() {
+                        *value = Value::String(String::new());
+                    } else {
+                        normalize(value);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn streaming_normalization_matches_cloned_reference() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/claude-2.1.326-macos-x64-cch.json"
+        ))
+        .unwrap();
+        let synthetic = json!({
+            "model": "m", "max_tokens": 1, "fallbacks": ["x"], "fallback_credit_token": "t",
+            "nested": [{"model": "inner", "max_tokens": 5, "keep": [1, 2.5, -3e300, null, true]},
+                       {"model": {"not": "a string"}}, "esc\"ape\u{1}\u{7f} 🦀", []],
+            "empty": {}
+        });
+        for value in [fixture, synthetic] {
+            let mut reference = value.clone();
+            normalize(&mut reference);
+            let expected = serde_json::to_vec(&reference).unwrap();
+            assert_eq!(serde_json::to_vec(&Normalized(&value)).unwrap(), expected);
+            let mut hasher = HashWriter(Xxh64::new(CCH_SEED));
+            serde_json::to_writer(
+                std::io::BufWriter::with_capacity(7, &mut hasher),
+                &Normalized(&value),
+            )
+            .unwrap();
+            assert_eq!(
+                hasher.0.digest(),
+                xxhash_rust::xxh64::xxh64(&expected, CCH_SEED)
+            );
+        }
     }
 }

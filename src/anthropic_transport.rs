@@ -162,18 +162,18 @@ impl AnthropicTransport {
     /// Keep existing response/streaming handlers while using the dedicated TLS
     /// connection for inference. The streaming body is never buffered here.
     pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let request = request.build()?;
-        let body = request
-            .body()
-            .map(|b| {
-                b.as_bytes()
-                    .context("Inference body must be replayable JSON")
-            })
-            .transpose()?
-            .unwrap_or_default()
-            .to_vec();
+        let mut request = request.build()?;
+        // Take ownership of the body so the original buffer is released as soon
+        // as the finalized copy exists; retries share one refcounted `Bytes`.
+        let body = match request.body_mut().take() {
+            Some(body) => bytes::Bytes::copy_from_slice(
+                body.as_bytes()
+                    .context("Inference body must be replayable JSON")?,
+            ),
+            None => bytes::Bytes::new(),
+        };
         let body = if request.url().path() == "/v1/messages" {
-            crate::transforms::billing::finalize(&body)?
+            crate::transforms::billing::finalize(body)?
         } else {
             body
         };
