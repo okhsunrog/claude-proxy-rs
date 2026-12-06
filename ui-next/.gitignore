@@ -1,0 +1,4 @@
+# Asset bundle written by `ui-next-bundle` and embedded by build.rs.
+/dist/
+# Tailwind output; lives here instead of $OUT_DIR so its asset ID is stable.
+/generated/

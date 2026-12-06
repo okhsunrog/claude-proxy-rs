@@ -15,12 +15,20 @@ run:
 build-ui:
     cd admin-ui && vp install && vp exec vue-tsc --build && vp build
 
+# Bundle the Topcoat spike's assets into ui-next/dist, which the next cargo build embeds
+bundle-ui-next:
+    cargo run -p ui-next-bundle
+
+# Run the Topcoat spike pages on their own with synthetic data (no database)
+demo-ui-next: bundle-ui-next
+    cargo run -p ui-next --example demo
+
 # Build release binary (includes embedded UI)
-build: build-ui
+build: build-ui bundle-ui-next
     cargo build --release
 
 # Portable Linux release, including on NixOS build hosts
-build-portable: build-ui
+build-portable: build-ui bundle-ui-next
     nix shell nixpkgs#cargo-zigbuild nixpkgs#zig nixpkgs#gnumake --command cargo zigbuild --locked --release --target x86_64-unknown-linux-musl
 
 # Run cargo tests

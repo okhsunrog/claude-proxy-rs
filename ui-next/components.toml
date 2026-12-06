@@ -1,0 +1,25 @@
+# Topcoat UI install state. Managed by `topcoat ui`.
+version = 1
+components_dir = "src/components"
+
+[theme]
+name = "neutral"
+registry = "topcoat"
+hash = "sha256:5e370e648fef95d78c8b048d99be7f7d79fd82132f8c9cc1ce854d3b73024137"
+file = "styles.css"
+
+[registries.topcoat.components.alert]
+hash = "sha256:e92db3e117e52149a1410956293c90544ac8679341427f8f27f6de95a90f73c6"
+file = "src/components/alert.rs"
+
+[registries.topcoat.components.badge]
+hash = "sha256:4d9c160f211e8a29a0fcad069f104229a5b4629bf9774fd2f490b747175f90d8"
+file = "src/components/badge.rs"
+
+[registries.topcoat.components.button]
+hash = "sha256:53bddb06a7db178a09d1e9395c1edb5e055b5f50107e8d4708ca029ecc1593af"
+file = "src/components/button.rs"
+
+[registries.topcoat.components.card]
+hash = "sha256:e08d76f7aef2db99246f144b904419db5aacd5712af8112b611f11454203b621"
+file = "src/components/card.rs"

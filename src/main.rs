@@ -387,12 +387,21 @@ async fn main() -> Result<()> {
                 )),
         );
 
+    // Topcoat spike: server-rendered pages under /admin/next. They are merged
+    // at the root because Topcoat matches full paths, and guarded like the
+    // admin API, including the endpoints Topcoat generates under /_topcoat.
+    let next_pages = ui_next::pages(Arc::new(admin::RequestLogUsage)).layer(
+        middleware::from_fn_with_state(state.clone(), admin_auth_middleware),
+    );
+
     let app = NormalizePath::trim_trailing_slash(
         Router::new()
             .route("/health", get(health::health))
             .route("/version", get(health::version))
             .nest("/admin", admin_routes)
             .nest("/v1", api_routes)
+            .merge(next_pages)
+            .merge(ui_next::assets())
             .layer(cors)
             .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(state),
@@ -417,4 +426,27 @@ async fn main() -> Result<()> {
         .context("HTTP server failed")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// axum panics on overlapping routes, and does so while the router is
+    /// assembled at startup. This assembles the admin routes beside the
+    /// Topcoat spike the way `main` does, without needing a database.
+    #[test]
+    fn topcoat_spike_routes_fit_beside_the_admin_routes() {
+        let (api_router, _) = admin_openapi_router().split_for_parts();
+        let (user_router, _) = user_usage::user_usage_router().split_for_parts();
+        let admin_routes = Router::new()
+            .merge(user_router)
+            .merge(api_router)
+            .merge(admin::static_routes());
+
+        let _app: Router<Arc<AppState>> = Router::new()
+            .nest("/admin", admin_routes)
+            .merge(ui_next::pages(Arc::new(admin::RequestLogUsage)))
+            .merge(ui_next::assets());
+    }
 }

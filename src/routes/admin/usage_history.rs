@@ -2,6 +2,8 @@ use axum::{Json, extract::Query, http::StatusCode};
 use serde::Deserialize;
 use utoipa::ToSchema;
 
+use ui_next::data::{Period, UsageFuture, UsagePoint, UsageSource};
+
 use super::{ErrorResponse, SuccessResponse};
 use crate::db;
 use crate::usage::history::{
@@ -19,6 +21,36 @@ pub struct UsageHistoryQuery {
     pub period: Option<String>,
     /// Restrict the result to a single client key. Absent = all keys.
     pub key_id: Option<String>,
+}
+
+// --- Topcoat spike ---
+
+/// Feeds the Topcoat usage page (`/admin/next/usage`) from the request log,
+/// across all client keys.
+pub struct RequestLogUsage;
+
+impl UsageSource for RequestLogUsage {
+    fn timeseries(&self, period: Period) -> UsageFuture<'_> {
+        Box::pin(async move {
+            let period = HistoryPeriod::parse(Some(period.label()));
+            let conn = db::get_conn().await.map_err(|e| e.to_string())?;
+            let response = timeseries(&conn, &period, None)
+                .await
+                .map_err(|e| format!("Failed to read usage history: {e}"))?;
+            Ok(response
+                .points
+                .into_iter()
+                .map(|point| UsagePoint {
+                    timestamp: point.timestamp,
+                    cost_microdollars: point.cost_microdollars,
+                    input_tokens: point.input_tokens,
+                    output_tokens: point.output_tokens,
+                    cache_read_tokens: point.cache_read_tokens,
+                    cache_write_tokens: point.cache_write_tokens,
+                })
+                .collect())
+        })
+    }
 }
 
 // --- Handlers ---

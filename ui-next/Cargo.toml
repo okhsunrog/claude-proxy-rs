@@ -1,0 +1,33 @@
+[package]
+name = "ui-next"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "Spike: server-rendered admin UI on Topcoat, embedded into the proxy binary"
+
+[dependencies]
+axum = "0.8.9"
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
+memory-serve = "2.4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Topcoat is 0.x with breaking minor releases, so the version is pinned exactly.
+topcoat = { version = "=0.12.1", default-features = false, features = [
+    "asset",
+    "font-fontsource",
+    "router",
+    "runtime",
+    "tower",
+    "ui",
+    "view",
+] }
+
+[build-dependencies]
+memory-serve = "2.4.0"
+topcoat = { version = "=0.12.1", default-features = false, features = ["tailwind"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

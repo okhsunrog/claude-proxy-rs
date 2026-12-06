@@ -1,0 +1,15 @@
+[package]
+name = "ui-next-bundle"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "Writes the asset bundle that ui-next embeds"
+
+# This is a separate package for two reasons. The bundler's HTTP client stays
+# out of the proxy's dependency graph. And `asset!` resolves its support crate
+# from the calling package's manifest: naming `topcoat-asset` in ui-next, even
+# as an optional dependency, makes the macro expect it to be linked.
+[dependencies]
+topcoat-asset = { version = "=0.12.1", features = ["bundler"] }
+ui-next = { path = ".." }
