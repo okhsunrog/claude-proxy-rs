@@ -2,7 +2,7 @@
 name = "claude-proxy-rs"
 version = "2.0.1"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 
 [dependencies]
 async-stream = "0.3.6"

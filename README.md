@@ -36,7 +36,7 @@ Use your existing Claude Pro/Max subscription with AI coding assistants and tool
 
 ### Requirements
 
-- [Rust](https://www.rust-lang.org/) >= 1.100.0 (edition 2024)
+- [Rust](https://www.rust-lang.org/) >= 1.100.1 (edition 2024)
 - C/C++ compiler, CMake, Make, Perl and libclang for the inference TLS transport
 - [Bun](https://bun.sh/) >= 1.4.2
 - [Vite+](https://viteplus.dev/) (`vp` CLI) — unified frontend toolchain
