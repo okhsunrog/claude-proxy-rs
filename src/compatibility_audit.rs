@@ -272,6 +272,24 @@ async fn upstream(
         .into_response()
 }
 
+const AUDIT_MODEL: &str = "claude-sonnet-4-6";
+
+fn user_prompt(content: &str) -> Value {
+    json!({
+        "model": AUDIT_MODEL,
+        "messages": [{ "role": "user", "content": content }],
+    })
+}
+
+async fn captured_attempts(captures: &Mutex<Vec<Value>>, marker: &str) -> usize {
+    captures
+        .lock()
+        .await
+        .iter()
+        .filter(|body| body["messages"][0]["content"].to_string().contains(marker))
+        .count()
+}
+
 #[tokio::test]
 #[ignore = "Requires isolated loopback PostgreSQL via PROXY_AUDIT_DATABASE_URL, uv and PROXY_AUDIT_ROOT"]
 async fn real_clients_through_http_and_postgres() {
@@ -340,6 +358,15 @@ async fn real_clients_through_http_and_postgres() {
         )
         .with_state(state.clone());
     let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let post = |endpoint: &str| client.post(format!("{proxy_url}/v1/{endpoint}"));
+    let send = async |endpoint: &str, key: &str, body: Value| {
+        post(endpoint)
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
     for mode in ["native", "native-stream", "openai", "openai-stream"] {
         let key = state
             .client_keys
@@ -394,8 +421,7 @@ async fn real_clients_through_http_and_postgres() {
         })
         .await
         .expect("usage must reach DB once for every completion/cancellation");
-        let response = client
-            .post(format!("{proxy_url}/v1/messages"))
+        let response = post("messages")
             .header("x-api-key", &key.key)
             .header("x-proxy-client-profile", "typo")
             .json(&json!({"model":"claude-sonnet-4-6","messages":[]}))
@@ -403,8 +429,8 @@ async fn real_clients_through_http_and_postgres() {
             .await
             .unwrap();
         assert_eq!(response.status(), 400);
-        for endpoint in ["/v1/messages", "/v1/chat/completions"] {
-            let response=client.post(format!("{proxy_url}{endpoint}")).bearer_auth(&key.key).json(&json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"audit rate-limit"}]})).send().await.unwrap();
+        for endpoint in ["messages", "chat/completions"] {
+            let response = send(endpoint, &key.key, user_prompt("audit rate-limit")).await;
             assert_eq!(response.status(), 429);
             assert_eq!(response.headers()["retry-after"], "3");
             assert_eq!(response.headers()["retry-after-ms"], "3000");
@@ -505,31 +531,17 @@ async fn real_clients_through_http_and_postgres() {
     for endpoint in ["messages", "chat/completions"] {
         for streaming in [false, true] {
             let marker = format!("audit retry {endpoint} {streaming}");
-            let response=client.post(format!("{proxy_url}/v1/{endpoint}")).bearer_auth(&retry_key.key).json(&json!({"model":"claude-sonnet-4-6","stream":streaming,"messages":[{"role":"user","content":marker}]})).send().await.unwrap();
+            let mut body = user_prompt(&marker);
+            body["stream"] = json!(streaming);
+            let response = send(endpoint, &retry_key.key, body).await;
             assert_eq!(response.status(), 200);
             assert!(response.text().await.unwrap().contains("done"));
-            let attempts = captures
-                .lock()
-                .await
-                .iter()
-                .filter(|b| b["messages"][0]["content"].to_string().contains(&marker))
-                .count();
-            assert_eq!(attempts, 2);
+            assert_eq!(captured_attempts(&captures, &marker).await, 2);
         }
     }
-    let response=client.post(format!("{proxy_url}/v1/messages")).bearer_auth(&retry_key.key).json(&json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"audit retry-max"}]})).send().await.unwrap();
+    let response = send("messages", &retry_key.key, user_prompt("audit retry-max")).await;
     assert_eq!(response.status(), 529);
-    assert_eq!(
-        captures
-            .lock()
-            .await
-            .iter()
-            .filter(|b| b["messages"][0]["content"]
-                .to_string()
-                .contains("audit retry-max"))
-            .count(),
-        3
-    );
+    assert_eq!(captured_attempts(&captures, "audit retry-max").await, 3);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let entries = state
@@ -575,7 +587,17 @@ async fn real_clients_through_http_and_postgres() {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("{}", String::from_utf8_lossy(&output.stdout));
-    let response=client.post(format!("{proxy_url}/v1/messages")).bearer_auth(state.client_keys.create("other-thread-client".into()).await.unwrap().key).json(&json!({"model":"claude-sonnet-4-6","thread":{"type":"continue","previous_message_id":"msg_audit"},"messages":[]})).send().await.unwrap();
+    let other_key = state
+        .client_keys
+        .create("other-thread-client".into())
+        .await
+        .unwrap();
+    let continuation = json!({
+        "model": AUDIT_MODEL,
+        "thread": { "type": "continue", "previous_message_id": "msg_audit" },
+        "messages": [],
+    });
+    let response = send("messages", &other_key.key, continuation).await;
     assert_eq!(response.status(), 404);
     assert_eq!(
         response.json::<Value>().await.unwrap()["error"]["details"]["error_code"],
