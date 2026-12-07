@@ -37,6 +37,7 @@ declare module 'vue' {
     UInput: typeof import('./node_modules/@nuxt/ui/dist/runtime/components/Input.vue')['default']
     UModal: typeof import('./node_modules/@nuxt/ui/dist/runtime/components/Modal.vue')['default']
     UProgress: typeof import('./node_modules/@nuxt/ui/dist/runtime/components/Progress.vue')['default']
+    UsageChart: typeof import('./src/components/UsageChart.vue')['default']
     UsageHistory: typeof import('./src/components/UsageHistory.vue')['default']
     UsageStats: typeof import('./src/components/UsageStats.vue')['default']
     USelect: typeof import('./node_modules/@nuxt/ui/dist/runtime/components/Select.vue')['default']

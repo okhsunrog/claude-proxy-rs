@@ -4,7 +4,7 @@ import type { UserUsageResponse, TimeseriesResponse, ModelBreakdownResponse } fr
 import { createClient, createConfig } from '../client/client'
 
 export type { UserUsageResponse, TimeseriesResponse, ModelBreakdownResponse }
-export type Period = '24h' | '7d' | '30d'
+import type { Period } from '../utils/usageChart'
 
 // A separate client instance that injects the user's Bearer token
 function makeUserClient(token: string) {

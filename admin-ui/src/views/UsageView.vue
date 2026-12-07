@@ -1,23 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
-import { Line } from 'vue-chartjs'
-import {
-  Chart as ChartJS,
-  LineElement,
-  PointElement,
-  LinearScale,
-  CategoryScale,
-  Filler,
-  Tooltip,
-  Legend,
-  type TooltipItem,
-} from 'chart.js'
-import { useUserUsage, type Period } from '../composables/useUserUsage'
+import UsageChart from '../components/UsageChart.vue'
+import { periods, categoryColors } from '../utils/usageChart'
+import { useUserUsage } from '../composables/useUserUsage'
 import UsageStats from '../components/UsageStats.vue'
 import CategoryDistribution from '../components/CategoryDistribution.vue'
-import { formatCost } from '../utils/format'
-
-ChartJS.register(LineElement, PointElement, LinearScale, CategoryScale, Filler, Tooltip, Legend)
+import { formatCost, formatTokenCount } from '../utils/format'
 
 const {
   token,
@@ -36,11 +24,6 @@ const {
 
 const tokenInput = ref('')
 const activeTab = ref<'cost' | 'tokens'>('cost')
-const periods: { label: string; value: Period }[] = [
-  { label: '24h', value: '24h' },
-  { label: '7d', value: '7d' },
-  { label: '30d', value: '30d' },
-]
 
 onMounted(async () => {
   if (isAuthenticated.value) await fetchAll()
@@ -61,152 +44,7 @@ const keyUsage = computed(() => {
 
 const windowTokens = computed(() => usage.value?.usage.tokenCounts)
 
-// Chart helpers
-const isDark = computed(() => document.documentElement.classList.contains('dark'))
-const gridColor = computed(() =>
-  isDark.value ? 'rgba(108, 119, 140, 0.25)' : 'rgba(200, 200, 210, 0.3)',
-)
-
-function formatTimeLabel(timestamp: number): string {
-  const d = new Date(timestamp)
-  if (period.value === '24h')
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
-}
-
-function formatDollars(v: number): string {
-  if (v >= 1) return `$${v.toFixed(2)}`
-  if (v >= 0.01) return `$${v.toFixed(3)}`
-  return `$${v.toFixed(4)}`
-}
-
-function formatTokenCount(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(0)}K`
-  return v.toFixed(0)
-}
-
-const baseChartOptions = computed(() => ({
-  responsive: true,
-  maintainAspectRatio: false,
-  interaction: { intersect: false, mode: 'index' as const },
-  plugins: { legend: { display: false } },
-  scales: {
-    x: {
-      grid: { color: gridColor.value },
-      ticks: { color: isDark.value ? '#9ca3af' : '#6b7280', maxTicksLimit: 6 },
-    },
-    y: {
-      grid: { color: gridColor.value },
-      ticks: { color: isDark.value ? '#9ca3af' : '#6b7280', maxTicksLimit: 4 },
-    },
-  },
-  elements: { point: { radius: 0, hoverRadius: 4 }, line: { tension: 0.3 } },
-}))
-
 const points = computed(() => timeseries.value?.points ?? [])
-
-const costChartData = computed(() => ({
-  labels: points.value.map((p) => formatTimeLabel(p.timestamp)),
-  datasets: [
-    {
-      label: 'Cost ($)',
-      data: points.value.map((p) => p.costMicrodollars / 1_000_000),
-      borderColor: '#22c55e',
-      backgroundColor: 'rgba(34, 197, 94, 0.15)',
-      fill: true,
-    },
-  ],
-}))
-
-const costChartOptions = computed(() => ({
-  ...baseChartOptions.value,
-  plugins: {
-    ...baseChartOptions.value.plugins,
-    tooltip: {
-      callbacks: { label: (ctx: TooltipItem<'line'>) => formatDollars(ctx.parsed.y ?? 0) },
-    },
-  },
-  scales: {
-    ...baseChartOptions.value.scales,
-    y: {
-      ...baseChartOptions.value.scales.y,
-      ticks: {
-        ...baseChartOptions.value.scales.y.ticks,
-        callback: (v: string | number) => formatDollars(Number(v)),
-      },
-    },
-  },
-}))
-
-const tokenChartData = computed(() => ({
-  labels: points.value.map((p) => formatTimeLabel(p.timestamp)),
-  datasets: [
-    {
-      label: 'Input',
-      data: points.value.map((p) => p.inputTokens),
-      borderColor: '#3b82f6',
-      backgroundColor: 'rgba(59, 130, 246, 0.1)',
-      fill: true,
-    },
-    {
-      label: 'Output',
-      data: points.value.map((p) => p.outputTokens),
-      borderColor: '#22c55e',
-      backgroundColor: 'rgba(34, 197, 94, 0.1)',
-      fill: true,
-    },
-    {
-      label: 'Cache Read',
-      data: points.value.map((p) => p.cacheReadTokens),
-      borderColor: '#f59e0b',
-      backgroundColor: 'rgba(245, 158, 11, 0.1)',
-      fill: true,
-    },
-  ],
-}))
-
-const tokenChartOptions = computed(() => ({
-  ...baseChartOptions.value,
-  plugins: {
-    ...baseChartOptions.value.plugins,
-    legend: {
-      display: true,
-      labels: {
-        color: isDark.value ? '#9ca3af' : '#6b7280',
-        usePointStyle: true,
-        pointStyle: 'circle',
-      },
-    },
-    tooltip: {
-      callbacks: {
-        label: (ctx: TooltipItem<'line'>) =>
-          `${ctx.dataset.label ?? ''}: ${formatTokenCount(ctx.parsed.y ?? 0)}`,
-      },
-    },
-  },
-  scales: {
-    ...baseChartOptions.value.scales,
-    y: {
-      ...baseChartOptions.value.scales.y,
-      ticks: {
-        ...baseChartOptions.value.scales.y.ticks,
-        callback: (v: string | number) => formatTokenCount(Number(v)),
-      },
-    },
-  },
-}))
-
-const categoryColors = [
-  '#22c55e',
-  '#3b82f6',
-  '#f59e0b',
-  '#ef4444',
-  '#8b5cf6',
-  '#ec4899',
-  '#06b6d4',
-  '#f97316',
-]
 
 const totalCost = computed(() => points.value.reduce((s, p) => s + p.costMicrodollars, 0))
 
@@ -359,7 +197,7 @@ const hasHistory = computed(() => points.value.some((p) => p.requestCount > 0))
             <UCard>
               <template #header><span class="text-sm font-medium">Cost over time</span></template>
               <div style="height: 220px">
-                <Line :data="costChartData" :options="costChartOptions" />
+                <UsageChart :points="points" :period="period" metric="cost" />
               </div>
             </UCard>
             <UCard v-if="modelCategories.length > 0">
@@ -377,7 +215,7 @@ const hasHistory = computed(() => points.value.some((p) => p.requestCount > 0))
             <UCard>
               <template #header><span class="text-sm font-medium">Tokens over time</span></template>
               <div style="height: 220px">
-                <Line :data="tokenChartData" :options="tokenChartOptions" />
+                <UsageChart :points="points" :period="period" metric="tokens" />
               </div>
             </UCard>
             <UCard v-if="modelTokenCategories.length > 0">

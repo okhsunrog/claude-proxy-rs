@@ -15,7 +15,7 @@ import {
   listKeys,
 } from '../client'
 
-export type Period = '24h' | '7d' | '30d'
+import type { Period } from '../utils/usageChart'
 export type { TimeseriesPoint, ModelBreakdown, KeyBreakdown, KeyModelBreakdown }
 
 const period = ref<Period>('24h')
