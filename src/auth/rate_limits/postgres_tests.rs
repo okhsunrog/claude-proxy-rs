@@ -22,6 +22,32 @@ async fn key_policy_regressions() -> anyhow::Result<()> {
     store.set_allowed_models(id, vec![]).await?;
     assert!(store.is_model_allowed(id, "a").await?);
     model_window_costs(&store, id).await?;
+    let windows = SubscriptionState::default();
+    store
+        .set_limits(
+            id,
+            TokenLimits {
+                total_limit: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let exceeded = store
+        .check_limits(id, &windows)
+        .await
+        .expect_err("zero budget");
+    assert!(matches!(exceeded, ProxyError::RateLimitExceeded(_)));
+    assert_eq!(exceeded.to_openai_response().status(), 429);
+    db::get_conn().await?.close().await;
+    for result in [
+        store.check_limits(id, &windows).await,
+        store.check_model_limits(id, "a", &windows).await,
+    ] {
+        let error = result.expect_err("closed test database");
+        assert!(matches!(error, ProxyError::Database { .. }));
+        assert_eq!(error.to_openai_response().status(), 500);
+        assert_eq!(error.to_anthropic_response().status(), 500);
+    }
     Ok(())
 }
 async fn model_window_costs(store: &ClientKeysStore, id: &str) -> anyhow::Result<()> {
@@ -64,10 +90,7 @@ async fn model_window_costs(store: &ClientKeysStore, id: &str) -> anyhow::Result
     for window in [&entry.five_hour, &entry.weekly, &entry.total] {
         assert_eq!((window.input, window.cost_microdollars), (10, 10));
     }
-    store
-        .check_model_limits(id, &model, &windows)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    store.check_model_limits(id, &model, &windows).await?;
     let (_, key_usage) = store.get_usage(id).await?.expect("key exists");
     assert_eq!(
         (key_usage.token_counts.total, key_usage.total_tokens),

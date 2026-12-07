@@ -95,7 +95,7 @@ pub async fn validate_inference_key(
     let window_resets = state.usage_cache.snapshot().await.window_state();
 
     // Check global limits (cost-based, derived from per-model aggregation)
-    if let Err(msg) = state
+    if let Err(error) = state
         .client_keys
         .check_limits(&client_key.id, &window_resets)
         .await
@@ -103,9 +103,9 @@ pub async fn validate_inference_key(
         warn!(
             key = %client_key.name,
             key_id = %client_key.id,
-            "auth rejected: global rate limit exceeded: {msg}"
+            "auth rejected: global limit check: {error}"
         );
-        return Err(ProxyError::RateLimitExceeded(msg));
+        return Err(error);
     }
 
     if model == crate::routes::transcription::TRANSCRIPTION_MODEL {
@@ -137,7 +137,7 @@ pub async fn validate_inference_key(
     }
 
     // Check per-model limits (cost-based, from request_log)
-    if let Err(msg) = state
+    if let Err(error) = state
         .client_keys
         .check_model_limits(&client_key.id, model, &window_resets)
         .await
@@ -145,9 +145,9 @@ pub async fn validate_inference_key(
         warn!(
             key = %client_key.name,
             %model,
-            "auth rejected: per-model rate limit exceeded: {msg}"
+            "auth rejected: per-model limit check: {error}"
         );
-        return Err(ProxyError::RateLimitExceeded(msg));
+        return Err(error);
     }
 
     // Block keys without extra-usage permission when subscription limits are

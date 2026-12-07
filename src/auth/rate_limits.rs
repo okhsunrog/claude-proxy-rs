@@ -58,14 +58,12 @@ impl ClientKeysStore {
         &self,
         id: &str,
         window_resets: &SubscriptionState,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProxyError> {
         let now = timestamp_millis();
-        let conn = db::get_conn().await.map_err(|e| e.to_string())?;
+        let conn = db::get_conn().await?;
 
         // Update window boundaries
-        let ws = maybe_reset_expired_windows(&conn, id, now, window_resets)
-            .await
-            .map_err(|e| e.to_string())?;
+        let ws = maybe_reset_expired_windows(&conn, id, now, window_resets).await?;
 
         // Read limits
         let row = sqlx::query!(
@@ -74,8 +72,8 @@ impl ClientKeysStore {
         )
         .fetch_optional(&conn)
         .await
-        .map_err(|e| format!("DB error: {e}"))?
-        .ok_or_else(|| "Key not found".to_string())?;
+        .db_context("Failed to read key limits")?
+        .ok_or(ProxyError::InvalidApiKey)?;
 
         let five_hour_limit = opt_i64_to_u64(row.five_hour_limit);
         let weekly_limit = opt_i64_to_u64(row.weekly_limit);
@@ -87,35 +85,33 @@ impl ClientKeysStore {
         }
 
         // Aggregate usage from request_log
-        let (cost, _) = aggregate_key_usage(&conn, id, &ws)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (cost, _) = aggregate_key_usage(&conn, id, &ws).await?;
 
         if let Some(limit) = five_hour_limit
             && cost.five_hour >= limit
         {
-            return Err(format!(
-                "5-hour token limit exceeded ({}/{})",
+            return Err(ProxyError::RateLimitExceeded(format!(
+                "5-hour cost limit exceeded ({}/{} microdollars)",
                 cost.five_hour, limit
-            ));
+            )));
         }
 
         if let Some(limit) = weekly_limit
             && cost.weekly >= limit
         {
-            return Err(format!(
-                "Weekly token limit exceeded ({}/{})",
+            return Err(ProxyError::RateLimitExceeded(format!(
+                "Weekly cost limit exceeded ({}/{} microdollars)",
                 cost.weekly, limit
-            ));
+            )));
         }
 
         if let Some(limit) = total_limit
             && cost.total >= limit
         {
-            return Err(format!(
-                "Total token limit exceeded ({}/{})",
+            return Err(ProxyError::RateLimitExceeded(format!(
+                "Total cost limit exceeded ({}/{} microdollars)",
                 cost.total, limit
-            ));
+            )));
         }
 
         Ok(())
@@ -399,14 +395,12 @@ impl ClientKeysStore {
         key_id: &str,
         model: &str,
         window_resets: &SubscriptionState,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProxyError> {
         let now = timestamp_millis();
-        let conn = db::get_conn().await.map_err(|e| e.to_string())?;
+        let conn = db::get_conn().await?;
 
         // Update window boundaries
-        let ws = maybe_reset_expired_windows(&conn, key_id, now, window_resets)
-            .await
-            .map_err(|e| e.to_string())?;
+        let ws = maybe_reset_expired_windows(&conn, key_id, now, window_resets).await?;
 
         let row = sqlx::query!(
             "SELECT five_hour_limit, weekly_limit, total_limit, count_from FROM key_model_limits WHERE key_id = $1 AND model = $2",
@@ -415,7 +409,7 @@ impl ClientKeysStore {
         )
         .fetch_optional(&conn)
         .await
-        .map_err(|e| format!("DB error: {e}"))?;
+        .db_context("Failed to read model limits")?;
 
         let Some(row) = row else {
             return Ok(()); // No row = no limits
@@ -432,41 +426,35 @@ impl ClientKeysStore {
         let total_from = ws.total_count_from.max(model_count_from);
 
         if let Some(limit) = five_hour_limit {
-            let cost = query_model_cost(&conn, key_id, model, five_hour_from)
-                .await
-                .map_err(|e| e.to_string())?;
+            let cost = query_model_cost(&conn, key_id, model, five_hour_from).await?;
             if cost >= limit {
-                return Err(format!(
+                return Err(ProxyError::RateLimitExceeded(format!(
                     "5-hour model limit exceeded for {model} (${:.2}/${:.2})",
                     cost as f64 / 1_000_000.0,
                     limit as f64 / 1_000_000.0
-                ));
+                )));
             }
         }
 
         if let Some(limit) = weekly_limit {
-            let cost = query_model_cost(&conn, key_id, model, weekly_from)
-                .await
-                .map_err(|e| e.to_string())?;
+            let cost = query_model_cost(&conn, key_id, model, weekly_from).await?;
             if cost >= limit {
-                return Err(format!(
+                return Err(ProxyError::RateLimitExceeded(format!(
                     "Weekly model limit exceeded for {model} (${:.2}/${:.2})",
                     cost as f64 / 1_000_000.0,
                     limit as f64 / 1_000_000.0
-                ));
+                )));
             }
         }
 
         if let Some(limit) = total_limit {
-            let cost = query_model_cost(&conn, key_id, model, total_from)
-                .await
-                .map_err(|e| e.to_string())?;
+            let cost = query_model_cost(&conn, key_id, model, total_from).await?;
             if cost >= limit {
-                return Err(format!(
+                return Err(ProxyError::RateLimitExceeded(format!(
                     "Total model limit exceeded for {model} (${:.2}/${:.2})",
                     cost as f64 / 1_000_000.0,
                     limit as f64 / 1_000_000.0
-                ));
+                )));
             }
         }
 
