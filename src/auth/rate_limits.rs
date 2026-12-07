@@ -343,21 +343,33 @@ impl ClientKeysStore {
         models: Vec<String>,
     ) -> Result<(), ProxyError> {
         let conn = db::get_conn().await?;
+        let mut tx = conn
+            .begin()
+            .await
+            .db_context("Failed to begin model access update")?;
+        // Serialize replacements even when the previous list was empty.
+        sqlx::query!(
+            "SELECT id FROM client_keys WHERE id = $1 FOR UPDATE",
+            key_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .db_context("Failed to lock key for model access update")?;
         sqlx::query!("DELETE FROM key_allowed_models WHERE key_id = $1", key_id)
-            .execute(&conn)
+            .execute(&mut *tx)
             .await
             .db_context("Failed to clear allowed models")?;
-
-        for model in &models {
-            sqlx::query!(
-                "INSERT INTO key_allowed_models (key_id, model) VALUES ($1, $2)",
-                key_id,
-                model.as_str(),
-            )
-            .execute(&conn)
+        sqlx::query!(
+            "INSERT INTO key_allowed_models (key_id, model) SELECT $1, unnest($2::text[])",
+            key_id,
+            &models
+        )
+        .execute(&mut *tx)
+        .await
+        .db_context("Failed to insert allowed models")?;
+        tx.commit()
             .await
-            .db_context("Failed to insert allowed model")?;
-        }
+            .db_context("Failed to commit model access update")?;
         Ok(())
     }
 
@@ -365,31 +377,9 @@ impl ClientKeysStore {
     /// If no rows exist in key_allowed_models for this key, all models are allowed.
     pub async fn is_model_allowed(&self, key_id: &str, model: &str) -> Result<bool, ProxyError> {
         let conn = db::get_conn().await?;
-        // Count total allowed models for this key
-        let total = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM key_allowed_models WHERE key_id = $1",
-            key_id
-        )
-        .fetch_one(&conn)
-        .await
-        .db_context("Failed to check model access")?;
-        let total = total.unwrap_or(0);
-
-        if total == 0 {
-            return Ok(true); // No whitelist = allow all
-        }
-
-        // Check if this specific model is in the whitelist
-        let count = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM key_allowed_models WHERE key_id = $1 AND model = $2",
-            key_id,
-            model,
-        )
-        .fetch_one(&conn)
-        .await
-        .db_context("Failed to check model access")?;
-        let count = count.unwrap_or(0);
-        Ok(count > 0)
+        sqlx::query_scalar!(r#"SELECT NOT EXISTS (SELECT 1 FROM key_allowed_models WHERE key_id = $1)
+               OR EXISTS (SELECT 1 FROM key_allowed_models WHERE key_id = $1 AND model = $2) AS "allowed!""#, key_id, model)
+            .fetch_one(&conn).await.db_context("Failed to check model access")
     }
 
     // ========================================================================
@@ -703,3 +693,6 @@ impl ClientKeysStore {
         Ok(affected > 0)
     }
 }
+
+#[cfg(test)]
+mod postgres_tests;
