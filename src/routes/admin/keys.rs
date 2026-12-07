@@ -61,6 +61,23 @@ pub struct ResetUsageRequest {
     reset_type: String,
 }
 
+impl ResetUsageRequest {
+    fn parse_type(&self) -> Result<UsageResetType, (StatusCode, Json<ErrorResponse>)> {
+        match self.reset_type.to_lowercase().as_str() {
+            "fivehour" | "hourly" => Ok(UsageResetType::FiveHour),
+            "weekly" => Ok(UsageResetType::Weekly),
+            "total" => Ok(UsageResetType::Total),
+            "all" => Ok(UsageResetType::All),
+            _ => Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "Invalid reset type. Use: fiveHour, weekly, total, or all".into(),
+                }),
+            )),
+        }
+    }
+}
+
 // --- Per-key model types ---
 
 #[derive(Serialize, ToSchema)]
@@ -345,20 +362,7 @@ pub async fn reset_key_usage(
     Path(id): Path<String>,
     Json(body): Json<ResetUsageRequest>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let reset_type = match body.reset_type.to_lowercase().as_str() {
-        "fivehour" | "hourly" => UsageResetType::FiveHour,
-        "weekly" => UsageResetType::Weekly,
-        "total" => UsageResetType::Total,
-        "all" => UsageResetType::All,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Invalid reset type. Use: fiveHour, weekly, total, or all".into(),
-                }),
-            ));
-        }
-    };
+    let reset_type = body.parse_type()?;
 
     match state.client_keys.reset_usage(&id, reset_type).await {
         Ok(true) => Ok(Json(SuccessResponse { success: true })),
@@ -567,20 +571,7 @@ pub async fn reset_key_model_usage(
     Path((id, model)): Path<(String, String)>,
     Json(body): Json<ResetUsageRequest>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let reset_type = match body.reset_type.to_lowercase().as_str() {
-        "fivehour" | "hourly" => UsageResetType::FiveHour,
-        "weekly" => UsageResetType::Weekly,
-        "total" => UsageResetType::Total,
-        "all" => UsageResetType::All,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Invalid reset type. Use: fiveHour, weekly, total, or all".into(),
-                }),
-            ));
-        }
-    };
+    let reset_type = body.parse_type()?;
 
     match state
         .client_keys
@@ -600,5 +591,33 @@ pub async fn reset_key_model_usage(
                 error: e.to_string(),
             }),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_type_accepts_legacy_alias_and_mixed_case() {
+        for value in ["fiveHour", "hourly", "HOURLY"] {
+            let request = ResetUsageRequest {
+                reset_type: value.into(),
+            };
+            assert!(matches!(request.parse_type(), Ok(UsageResetType::FiveHour)));
+        }
+    }
+
+    #[test]
+    fn unknown_reset_type_is_a_bad_request() {
+        let request = ResetUsageRequest {
+            reset_type: "monthly".into(),
+        };
+        let (status, Json(body)) = request.parse_type().unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body.error,
+            "Invalid reset type. Use: fiveHour, weekly, total, or all"
+        );
     }
 }
