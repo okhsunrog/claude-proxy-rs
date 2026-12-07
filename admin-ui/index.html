@@ -2,6 +2,30 @@
 <html lang="">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Match Nuxt UI's VueUse preference before the deferred app bundle runs. -->
+    <script>
+      ;(() => {
+        let dark = matchMedia('(prefers-color-scheme: dark)').matches
+        try {
+          const saved = localStorage.getItem('vueuse-color-scheme')
+          if (saved === 'dark' || saved === 'light') dark = saved === 'dark'
+        } catch {
+          // Storage can be disabled. Keep the system preference.
+        }
+        document.documentElement.classList.toggle('dark', dark)
+      })()
+    </script>
+    <style>
+      html {
+        color-scheme: light;
+        background-color: var(--ui-bg, #fff);
+      }
+      html.dark {
+        color-scheme: dark;
+        background-color: var(--ui-bg, #0f172b);
+      }
+    </style>
     <link rel="icon" href="/favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Claude Proxy</title>
