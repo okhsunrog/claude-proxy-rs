@@ -16,9 +16,8 @@ use crate::error::ProxyError;
 use crate::refusal::RefusalLog;
 use crate::transforms::{restore_response_tool_names, stream_restore_native_tool_names_with_usage};
 
-use super::auth::{
-    authenticate_anthropic, build_anthropic_request, extract_client_betas, send_with_reauth,
-};
+use super::auth::{authenticate_anthropic, build_anthropic_request, extract_client_betas};
+use super::inference::{Dispatch, rejection};
 use crate::anthropic_transport::Outgoing;
 use crate::body_budget::BodyPermit;
 
@@ -133,7 +132,29 @@ pub async fn messages(
             prepared.betas.push(beta);
         }
     }
-    let tool_name_map = prepared.tool_name_map;
+    if let Some(obj) = prepared.body.as_object() {
+        let keys: Vec<&String> = obj.keys().collect();
+        debug!(%model, %stream, "Forwarding to Anthropic with body keys: {keys:?}");
+    }
+    let dispatch = Dispatch {
+        token: &auth.token,
+        session_id: &session_id,
+        headers: &headers,
+        capture: capture.as_ref(),
+        cloak,
+    };
+    let (response, tool_name_map) = match dispatch.send(&state, permit, prepared).await {
+        Ok(sent) => sent,
+        Err(e) => return e.to_anthropic_response(),
+    };
+    if !response.status().is_success() {
+        return rejection(response, capture.as_ref(), |status, text| {
+            warn!(%status, %model, "Anthropic API error: {text}");
+            text
+        })
+        .await;
+    }
+
     let thread_turn = thread_mode.map(|_| crate::thread_state::Turn {
         store: state.threads.clone(),
         scope,
@@ -143,79 +164,6 @@ pub async fn messages(
             transform_thinking,
         },
     });
-    if let Some(capture) = &capture {
-        capture
-            .write_prepared(&prepared.body, &prepared.betas, cloak)
-            .await;
-    }
-
-    // Log outgoing request body keys for debugging
-    if let Some(obj) = prepared.body.as_object() {
-        let keys: Vec<&String> = obj.keys().collect();
-        debug!(model = %model, stream = %stream, "Forwarding to Anthropic with body keys: {keys:?}");
-    }
-
-    // Serialize once and free the parsed body before waiting on upstream.
-    let outgoing = match Outgoing::new(prepared.body, &state.inference_url) {
-        Ok(outgoing) => outgoing,
-        Err(e) => return ProxyError::ParseError(e.to_string()).to_anthropic_response(),
-    };
-    permit.release();
-    let betas = prepared.betas;
-
-    let response = match send_with_reauth(
-        &state,
-        &auth.token,
-        &state.inference_url,
-        &outgoing,
-        &betas,
-        &session_id,
-        &headers,
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(e) => return e.to_anthropic_response(),
-    };
-    // Upstream has the request; non-streaming responses may take minutes.
-    drop(outgoing);
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let upstream_headers = response.headers().clone();
-        if let Some(capture) = &capture {
-            capture
-                .write_upstream_response(status, response.headers())
-                .await;
-        }
-        let text: String = response.text().await.unwrap_or_default();
-        if let Some(capture) = &capture {
-            capture.write_upstream_body(&text).await;
-        }
-        warn!(
-            status = %status, model = %model,
-            "Anthropic API error: {text}"
-        );
-        let mut response = (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            text,
-        )
-            .into_response();
-        super::auth::preserve_retry_headers(&upstream_headers, &mut response);
-        return response;
-    }
-
-    // Update window resets from rate-limit headers on every successful response.
-    state
-        .usage_cache
-        .patch_from_headers(response.headers())
-        .await;
-    if let Some(capture) = &capture {
-        capture
-            .write_upstream_response(response.status(), response.headers())
-            .await;
-    }
-
     let refusals = RefusalLog::new(&model, &auth.client_key.id, response.headers());
     if stream {
         let body_stream = capture_byte_stream(

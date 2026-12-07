@@ -19,8 +19,8 @@ use crate::transforms::{
     stream_anthropic_to_openai_with_usage, transform_openai_request, transform_openai_response,
 };
 
-use super::auth::{authenticate_openai, send_with_reauth};
-use crate::anthropic_transport::Outgoing;
+use super::auth::authenticate_openai;
+use super::inference::{Dispatch, rejection};
 use crate::body_budget::BodyPermit;
 
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
@@ -122,65 +122,22 @@ pub async fn chat_completions(
         );
     }
     let prepared = crate::transforms::prepare::prepare_with_policy(anthropic_value, cloak, policy);
-    if let Some(capture) = &capture {
-        capture
-            .write_prepared(&prepared.body, &prepared.betas, cloak)
-            .await;
-    }
-
-    // Serialize once and free the parsed body before waiting on upstream.
-    let outgoing = match Outgoing::new(prepared.body, &state.inference_url) {
-        Ok(outgoing) => outgoing,
-        Err(e) => return ProxyError::ParseError(e.to_string()).to_openai_response(),
+    let dispatch = Dispatch {
+        token: &auth.token,
+        session_id: &session_id,
+        headers: &headers,
+        capture: capture.as_ref(),
+        cloak,
     };
-    permit.release();
-    let response = match send_with_reauth(
-        &state,
-        &auth.token,
-        &state.inference_url,
-        &outgoing,
-        &prepared.betas,
-        &session_id,
-        &headers,
-    )
-    .await
-    {
-        Ok(response) => response,
+    let (response, tool_name_map) = match dispatch.send(&state, permit, prepared).await {
+        Ok(sent) => sent,
         Err(e) => return e.to_openai_response(),
     };
-    // Upstream has the request; non-streaming responses may take minutes.
-    drop(outgoing);
-
     if !response.status().is_success() {
-        let status = response.status();
-        let upstream_headers = response.headers().clone();
-        if let Some(capture) = &capture {
-            capture
-                .write_upstream_response(status, response.headers())
-                .await;
-        }
-        let text: String = response.text().await.unwrap_or_default();
-        if let Some(capture) = &capture {
-            capture.write_upstream_body(&text).await;
-        }
-        let mut response = (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(json!({ "error": text })),
-        )
-            .into_response();
-        super::auth::preserve_retry_headers(&upstream_headers, &mut response);
-        return response;
-    }
-
-    // Update window resets from rate-limit headers on every successful response.
-    state
-        .usage_cache
-        .patch_from_headers(response.headers())
+        return rejection(response, capture.as_ref(), |_, text| {
+            Json(json!({ "error": text }))
+        })
         .await;
-    if let Some(capture) = &capture {
-        capture
-            .write_upstream_response(response.status(), response.headers())
-            .await;
     }
 
     let refusals = RefusalLog::new(&model, &auth.client_key.id, response.headers());
@@ -195,7 +152,7 @@ pub async fn chat_completions(
             model,
             state.clone(),
             key_id,
-            prepared.tool_name_map.clone(),
+            tool_name_map,
             refusals,
         );
 
@@ -250,8 +207,7 @@ pub async fn chat_completions(
             );
         }
 
-        let openai_response =
-            transform_openai_response(anthropic_response, &prepared.tool_name_map);
+        let openai_response = transform_openai_response(anthropic_response, &tool_name_map);
         match openai_response {
             Ok(value) => Json(value).into_response(),
             Err(e) => ProxyError::ParseError(e).to_openai_response(),
