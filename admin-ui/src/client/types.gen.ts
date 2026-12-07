@@ -314,6 +314,10 @@ export type TimeseriesResponse = {
 export type TokenBreakdown = {
     cacheRead: number;
     cacheWrite: number;
+    /**
+     * Actual recorded cost, not an estimate at today's prices.
+     */
+    costMicrodollars: number;
     input: number;
     output: number;
 };
@@ -348,6 +352,10 @@ export type TokenUsage = {
      * Cost in current 5-hour window (microdollars)
      */
     fiveHourTokens?: number;
+    /**
+     * Actual token counts in the key windows, independent of per-model resets.
+     */
+    tokenCounts?: WindowTotals;
     /**
      * Total cost (lifetime, microdollars)
      */
@@ -402,6 +410,12 @@ export type WebSessionRequest = {
 
 export type WebSessionStatusResponse = {
     configured: boolean;
+};
+
+export type WindowTotals = {
+    fiveHour: number;
+    total: number;
+    weekly: number;
 };
 
 export type ChatgptLogoutData = {

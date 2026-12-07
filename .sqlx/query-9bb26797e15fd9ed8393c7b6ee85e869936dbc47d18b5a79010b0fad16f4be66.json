@@ -1,0 +1,167 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH limits AS (SELECT * FROM key_model_limits WHERE key_id = $4),\n            ledger AS (\n                SELECT r.* FROM request_log r LEFT JOIN limits l USING (model)\n                WHERE r.key_id = $4 AND r.created_at >= LEAST($1::bigint, $2::bigint, $3::bigint)\n                    AND r.created_at >= COALESCE(l.count_from, 0)\n            )\n            SELECT COALESCE(l.model, r.model) AS \"model!\", l.five_hour_limit, l.weekly_limit, l.total_limit,\n                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS \"five_hour_input!\",\n                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS \"five_hour_output!\",\n                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS \"five_hour_cache_read!\",\n                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS \"five_hour_cache_write!\",\n                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $1), 0)::bigint AS \"five_hour_cost_microdollars!\",\n                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS \"weekly_input!\",\n                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS \"weekly_output!\",\n                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS \"weekly_cache_read!\",\n                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS \"weekly_cache_write!\",\n                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $2), 0)::bigint AS \"weekly_cost_microdollars!\",\n                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS \"total_input!\",\n                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS \"total_output!\",\n                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS \"total_cache_read!\",\n                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS \"total_cache_write!\",\n                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $3), 0)::bigint AS \"total_cost_microdollars!\"\n            FROM ledger r FULL JOIN limits l USING (model)\n            GROUP BY COALESCE(l.model, r.model), l.five_hour_limit, l.weekly_limit, l.total_limit\n            ORDER BY COALESCE(l.model, r.model)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "model!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "five_hour_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "key_model_limits",
+            "name": "five_hour_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "weekly_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "key_model_limits",
+            "name": "weekly_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "total_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "key_model_limits",
+            "name": "total_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "five_hour_input!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "five_hour_output!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "five_hour_cache_read!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "five_hour_cache_write!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "five_hour_cost_microdollars!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "weekly_input!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "weekly_output!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "weekly_cache_read!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "weekly_cache_write!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "weekly_cost_microdollars!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "total_input!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "total_output!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "total_cache_read!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "total_cache_write!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "total_cost_microdollars!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9bb26797e15fd9ed8393c7b6ee85e869936dbc47d18b5a79010b0fad16f4be66"
+}

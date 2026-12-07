@@ -21,5 +21,57 @@ async fn key_policy_regressions() -> anyhow::Result<()> {
     assert!(store.is_model_allowed(id, "b").await?);
     store.set_allowed_models(id, vec![]).await?;
     assert!(store.is_model_allowed(id, "a").await?);
+    model_window_costs(&store, id).await?;
+    Ok(())
+}
+async fn model_window_costs(store: &ClientKeysStore, id: &str) -> anyhow::Result<()> {
+    let models = crate::auth::ModelsStore::new();
+    let model = format!("test-{id}");
+    models.add(&model, 1., 0., 0., 0.).await?;
+    store
+        .set_model_limits(
+            id,
+            &model,
+            TokenLimits {
+                total_limit: Some(15),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let windows = SubscriptionState::default();
+    let report = |input_tokens| Usage {
+        input_tokens,
+        ..Default::default()
+    };
+    store
+        .record_model_usage(id, &model, &report(20), &windows)
+        .await?;
+    // Timestamps have millisecond precision; separate this record from the reset.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store
+        .reset_model_usage(id, &model, UsageResetType::All)
+        .await?;
+    store
+        .record_model_usage(id, &model, &report(10), &windows)
+        .await?;
+    models
+        .update(&model, Some(100.), None, None, None, None)
+        .await?;
+    let entries = store.get_model_usage(id).await?;
+    let [entry] = entries.as_slice() else {
+        anyhow::bail!("expected one model")
+    };
+    for window in [&entry.five_hour, &entry.weekly, &entry.total] {
+        assert_eq!((window.input, window.cost_microdollars), (10, 10));
+    }
+    store
+        .check_model_limits(id, &model, &windows)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let (_, key_usage) = store.get_usage(id).await?.expect("key exists");
+    assert_eq!(
+        (key_usage.token_counts.total, key_usage.total_tokens),
+        (30, 30)
+    );
     Ok(())
 }

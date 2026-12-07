@@ -2,17 +2,17 @@ use llm_relay::Usage;
 use tracing::warn;
 
 use super::windows::WindowState;
-use crate::auth::client_keys::i64_to_u64;
+use crate::auth::client_keys::{WindowTotals, i64_to_u64};
 use crate::db::Connection;
 use crate::error::{DbResultExt, ProxyError};
 
 /// Aggregate usage cost from request_log for a key across all three windows.
-/// Returns (five_hour_cost, weekly_cost, total_cost) in microdollars.
-pub(super) async fn aggregate_usage_costs(
+/// Cost in microdollars and raw token count for each key window.
+pub(super) async fn aggregate_key_usage(
     conn: &Connection,
     key_id: &str,
     ws: &WindowState,
-) -> Result<(u64, u64, u64), ProxyError> {
+) -> Result<(WindowTotals, WindowTotals), ProxyError> {
     let min_from = ws
         .five_hour_count_from
         .min(ws.weekly_count_from)
@@ -22,7 +22,10 @@ pub(super) async fn aggregate_usage_costs(
         "SELECT \
          COALESCE(SUM(CASE WHEN created_at >= $1 THEN cost_microdollars ELSE 0 END), 0)::BIGINT AS \"five_hour!\", \
          COALESCE(SUM(CASE WHEN created_at >= $2 THEN cost_microdollars ELSE 0 END), 0)::BIGINT AS \"weekly!\", \
-         COALESCE(SUM(CASE WHEN created_at >= $3 THEN cost_microdollars ELSE 0 END), 0)::BIGINT AS \"total!\" \
+         COALESCE(SUM(CASE WHEN created_at >= $3 THEN cost_microdollars ELSE 0 END), 0)::BIGINT AS \"total!\", \
+         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) FILTER (WHERE created_at >= $1), 0)::BIGINT AS \"five_hour_count!\", \
+         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) FILTER (WHERE created_at >= $2), 0)::BIGINT AS \"weekly_count!\", \
+         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) FILTER (WHERE created_at >= $3), 0)::BIGINT AS \"total_count!\" \
          FROM request_log WHERE key_id = $4 AND created_at >= $5",
         ws.five_hour_count_from as i64,
         ws.weekly_count_from as i64,
@@ -35,9 +38,16 @@ pub(super) async fn aggregate_usage_costs(
     .db_context("Failed to aggregate usage")?;
 
     Ok((
-        i64_to_u64(row.five_hour),
-        i64_to_u64(row.weekly),
-        i64_to_u64(row.total),
+        WindowTotals {
+            five_hour: i64_to_u64(row.five_hour),
+            weekly: i64_to_u64(row.weekly),
+            total: i64_to_u64(row.total),
+        },
+        WindowTotals {
+            five_hour: i64_to_u64(row.five_hour_count),
+            weekly: i64_to_u64(row.weekly_count),
+            total: i64_to_u64(row.total_count),
+        },
     ))
 }
 

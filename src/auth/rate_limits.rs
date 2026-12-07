@@ -1,5 +1,3 @@
-use std::collections::{HashMap, HashSet};
-
 use llm_relay::Usage;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -15,7 +13,7 @@ use crate::usage::SubscriptionState;
 mod cost;
 mod windows;
 
-use cost::{aggregate_usage_costs, compute_cost, query_model_cost};
+use cost::{aggregate_key_usage, compute_cost, query_model_cost};
 use windows::{WindowState, maybe_reset_expired_windows};
 
 // ============================================================================
@@ -30,6 +28,8 @@ pub struct TokenBreakdown {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Actual recorded cost, not an estimate at today's prices.
+    pub cost_microdollars: u64,
 }
 
 /// Per-model usage entry with limits and token breakdowns
@@ -87,34 +87,34 @@ impl ClientKeysStore {
         }
 
         // Aggregate usage from request_log
-        let (five_hour_cost, weekly_cost, total_cost) = aggregate_usage_costs(&conn, id, &ws)
+        let (cost, _) = aggregate_key_usage(&conn, id, &ws)
             .await
             .map_err(|e| e.to_string())?;
 
         if let Some(limit) = five_hour_limit
-            && five_hour_cost >= limit
+            && cost.five_hour >= limit
         {
             return Err(format!(
                 "5-hour token limit exceeded ({}/{})",
-                five_hour_cost, limit
+                cost.five_hour, limit
             ));
         }
 
         if let Some(limit) = weekly_limit
-            && weekly_cost >= limit
+            && cost.weekly >= limit
         {
             return Err(format!(
                 "Weekly token limit exceeded ({}/{})",
-                weekly_cost, limit
+                cost.weekly, limit
             ));
         }
 
         if let Some(limit) = total_limit
-            && total_cost >= limit
+            && cost.total >= limit
         {
             return Err(format!(
                 "Total token limit exceeded ({}/{})",
-                total_cost, limit
+                cost.total, limit
             ));
         }
 
@@ -245,22 +245,28 @@ impl ClientKeysStore {
         }
 
         let ws = WindowState {
-            five_hour_count_from,
-            weekly_count_from,
+            five_hour_count_from: if five_hour_expired {
+                key.usage.five_hour_reset_at
+            } else {
+                five_hour_count_from
+            },
+            weekly_count_from: if weekly_expired {
+                key.usage.weekly_reset_at
+            } else {
+                weekly_count_from
+            },
             total_count_from,
         };
-
-        let (five_hour_cost, weekly_cost, total_cost) =
-            aggregate_usage_costs(&conn, id, &ws).await?;
-
+        let (cost, token_counts) = aggregate_key_usage(&conn, id, &ws).await?;
         Ok(Some((
             key.limits,
             TokenUsage {
-                five_hour_tokens: if five_hour_expired { 0 } else { five_hour_cost },
+                token_counts,
+                five_hour_tokens: cost.five_hour,
                 five_hour_reset_at,
-                weekly_tokens: if weekly_expired { 0 } else { weekly_cost },
+                weekly_tokens: cost.weekly,
                 weekly_reset_at,
-                total_tokens: total_cost,
+                total_tokens: cost.total,
             },
         )))
     }
@@ -492,133 +498,84 @@ impl ClientKeysStore {
         let five_hour_expired = five_hour_reset_at > 0 && now >= five_hour_reset_at;
         let weekly_expired = weekly_reset_at > 0 && now >= weekly_reset_at;
 
-        let effective_five_hour = if five_hour_expired {
-            now
+        // An expired window starts at its previous reset boundary, just as in
+        // maybe_reset_expired_windows, without mutating state on a read.
+        let five_from = if five_hour_expired {
+            five_hour_reset_at
         } else {
             five_hour_count_from
         };
-        let effective_weekly = if weekly_expired {
-            now
+        let weekly_from = if weekly_expired {
+            weekly_reset_at
         } else {
             weekly_count_from
         };
-
-        // Read per-model limits and count_from
-        let limit_rows = sqlx::query!(
-            "SELECT model, five_hour_limit, weekly_limit, total_limit, count_from FROM key_model_limits WHERE key_id = $1",
-            key_id,
-        )
-        .fetch_all(&conn)
-        .await
-        .db_context("Failed to read model limits")?;
-
-        let mut model_limits: Vec<(String, TokenLimits, u64)> = Vec::new();
-        for row in limit_rows {
-            model_limits.push((
-                row.model,
-                TokenLimits {
+        let rows = sqlx::query!(r#"
+            WITH limits AS (SELECT * FROM key_model_limits WHERE key_id = $4),
+            ledger AS (
+                SELECT r.* FROM request_log r LEFT JOIN limits l USING (model)
+                WHERE r.key_id = $4 AND r.created_at >= LEAST($1::bigint, $2::bigint, $3::bigint)
+                    AND r.created_at >= COALESCE(l.count_from, 0)
+            )
+            SELECT COALESCE(l.model, r.model) AS "model!", l.five_hour_limit, l.weekly_limit, l.total_limit,
+                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS "five_hour_input!",
+                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS "five_hour_output!",
+                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS "five_hour_cache_read!",
+                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $1), 0)::bigint AS "five_hour_cache_write!",
+                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $1), 0)::bigint AS "five_hour_cost_microdollars!",
+                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS "weekly_input!",
+                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS "weekly_output!",
+                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS "weekly_cache_read!",
+                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS "weekly_cache_write!",
+                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $2), 0)::bigint AS "weekly_cost_microdollars!",
+                 COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS "total_input!",
+                 COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS "total_output!",
+                 COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS "total_cache_read!",
+                 COALESCE(SUM(cache_write_tokens) FILTER (WHERE created_at >= $3), 0)::bigint AS "total_cache_write!",
+                 COALESCE(SUM(cost_microdollars) FILTER (WHERE created_at >= $3), 0)::bigint AS "total_cost_microdollars!"
+            FROM ledger r FULL JOIN limits l USING (model)
+            GROUP BY COALESCE(l.model, r.model), l.five_hour_limit, l.weekly_limit, l.total_limit
+            ORDER BY COALESCE(l.model, r.model)"#,
+            five_from as i64, weekly_from as i64, total_count_from as i64, key_id
+        ).fetch_all(&conn).await.db_context("Failed to query model usage")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ModelUsageEntry {
+                model: row.model,
+                limits: TokenLimits {
                     five_hour_limit: opt_i64_to_u64(row.five_hour_limit),
                     weekly_limit: opt_i64_to_u64(row.weekly_limit),
                     total_limit: opt_i64_to_u64(row.total_limit),
                 },
-                i64_to_u64(row.count_from),
-            ));
-        }
-
-        // Get the minimum count_from across all windows for the broad query
-        let min_from = effective_five_hour
-            .min(effective_weekly)
-            .min(total_count_from);
-
-        // Query aggregated usage from request_log grouped by model
-        let usage_rows = sqlx::query!(
-            "SELECT model, \
-                 COALESCE(SUM(CASE WHEN created_at >= $1 THEN input_tokens ELSE 0 END), 0)::BIGINT AS \"five_hour_input!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $1 THEN output_tokens ELSE 0 END), 0)::BIGINT AS \"five_hour_output!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $1 THEN cache_read_tokens ELSE 0 END), 0)::BIGINT AS \"five_hour_cache_read!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $1 THEN cache_write_tokens ELSE 0 END), 0)::BIGINT AS \"five_hour_cache_write!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $2 THEN input_tokens ELSE 0 END), 0)::BIGINT AS \"weekly_input!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $2 THEN output_tokens ELSE 0 END), 0)::BIGINT AS \"weekly_output!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $2 THEN cache_read_tokens ELSE 0 END), 0)::BIGINT AS \"weekly_cache_read!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $2 THEN cache_write_tokens ELSE 0 END), 0)::BIGINT AS \"weekly_cache_write!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $3 THEN input_tokens ELSE 0 END), 0)::BIGINT AS \"total_input!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $3 THEN output_tokens ELSE 0 END), 0)::BIGINT AS \"total_output!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $3 THEN cache_read_tokens ELSE 0 END), 0)::BIGINT AS \"total_cache_read!\", \
-                 COALESCE(SUM(CASE WHEN created_at >= $3 THEN cache_write_tokens ELSE 0 END), 0)::BIGINT AS \"total_cache_write!\" \
-                 FROM request_log WHERE key_id = $4 AND created_at >= $5 GROUP BY model",
-            effective_five_hour as i64,
-            effective_weekly as i64,
-            total_count_from as i64,
-            key_id,
-            min_from as i64,
-        )
-        .fetch_all(&conn)
-        .await
-        .db_context("Failed to query model usage")?;
-
-        // Collect usage data from request_log
-        let mut usage_map: HashMap<String, (TokenBreakdown, TokenBreakdown, TokenBreakdown)> =
-            HashMap::new();
-        for row in usage_rows {
-            usage_map.insert(
-                row.model,
-                (
-                    TokenBreakdown {
-                        input: i64_to_u64(row.five_hour_input),
-                        output: i64_to_u64(row.five_hour_output),
-                        cache_read: i64_to_u64(row.five_hour_cache_read),
-                        cache_write: i64_to_u64(row.five_hour_cache_write),
-                    },
-                    TokenBreakdown {
-                        input: i64_to_u64(row.weekly_input),
-                        output: i64_to_u64(row.weekly_output),
-                        cache_read: i64_to_u64(row.weekly_cache_read),
-                        cache_write: i64_to_u64(row.weekly_cache_write),
-                    },
-                    TokenBreakdown {
-                        input: i64_to_u64(row.total_input),
-                        output: i64_to_u64(row.total_output),
-                        cache_read: i64_to_u64(row.total_cache_read),
-                        cache_write: i64_to_u64(row.total_cache_write),
-                    },
-                ),
-            );
-        }
-
-        // Merge: models from limits + models from usage
-        let mut all_models: HashSet<String> = HashSet::new();
-        for (model, _, _) in &model_limits {
-            all_models.insert(model.clone());
-        }
-        for model in usage_map.keys() {
-            all_models.insert(model.clone());
-        }
-
-        let mut entries = Vec::new();
-        for model in all_models {
-            let limits = model_limits
-                .iter()
-                .find(|(m, _, _)| m == &model)
-                .map(|(_, l, _)| l.clone())
-                .unwrap_or_default();
-
-            let (five_hour, weekly, total) = usage_map.remove(&model).unwrap_or_default();
-
-            entries.push(ModelUsageEntry {
-                model,
-                limits,
-                five_hour,
-                weekly,
-                total,
+                five_hour: TokenBreakdown {
+                    input: i64_to_u64(row.five_hour_input),
+                    output: i64_to_u64(row.five_hour_output),
+                    cache_read: i64_to_u64(row.five_hour_cache_read),
+                    cache_write: i64_to_u64(row.five_hour_cache_write),
+                    cost_microdollars: i64_to_u64(row.five_hour_cost_microdollars),
+                },
+                weekly: TokenBreakdown {
+                    input: i64_to_u64(row.weekly_input),
+                    output: i64_to_u64(row.weekly_output),
+                    cache_read: i64_to_u64(row.weekly_cache_read),
+                    cache_write: i64_to_u64(row.weekly_cache_write),
+                    cost_microdollars: i64_to_u64(row.weekly_cost_microdollars),
+                },
+                total: TokenBreakdown {
+                    input: i64_to_u64(row.total_input),
+                    output: i64_to_u64(row.total_output),
+                    cache_read: i64_to_u64(row.total_cache_read),
+                    cache_write: i64_to_u64(row.total_cache_write),
+                    cost_microdollars: i64_to_u64(row.total_cost_microdollars),
+                },
                 five_hour_reset_at: if five_hour_expired {
                     0
                 } else {
                     five_hour_reset_at
                 },
                 weekly_reset_at: if weekly_expired { 0 } else { weekly_reset_at },
-            });
-        }
-        Ok(entries)
+            })
+            .collect())
     }
 
     /// Set per-model limits for a key (UPSERT into key_model_limits)

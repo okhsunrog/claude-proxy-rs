@@ -59,18 +59,7 @@ const keyUsage = computed(() => {
   return { limits: usage.value.limits, usage: usage.value.usage }
 })
 
-// Aggregate token counts per window from model_entries
-const windowTokens = computed(() => {
-  const entries = usage.value?.modelEntries ?? []
-  const sum = (fn: (e: (typeof entries)[0]) => number) => entries.reduce((s, e) => s + fn(e), 0)
-  return {
-    fiveHour: sum(
-      (e) => e.fiveHour.input + e.fiveHour.output + e.fiveHour.cacheRead + e.fiveHour.cacheWrite,
-    ),
-    weekly: sum((e) => e.weekly.input + e.weekly.output + e.weekly.cacheRead + e.weekly.cacheWrite),
-    total: sum((e) => e.total.input + e.total.output + e.total.cacheRead + e.total.cacheWrite),
-  }
-})
+const windowTokens = computed(() => usage.value?.usage.tokenCounts)
 
 // Chart helpers
 const isDark = computed(() => document.documentElement.classList.contains('dark'))
@@ -314,7 +303,7 @@ const hasHistory = computed(() => points.value.some((p) => p.requestCount > 0))
           </template>
           <UsageStats :usage="keyUsage" />
           <!-- Token counts per window -->
-          <div v-if="windowTokens.total > 0" class="grid grid-cols-3 gap-3 mt-3">
+          <div v-if="windowTokens && windowTokens.total > 0" class="grid grid-cols-3 gap-3 mt-3">
             <div
               v-for="item in [
                 { label: '5-Hour tokens', value: windowTokens.fiveHour },

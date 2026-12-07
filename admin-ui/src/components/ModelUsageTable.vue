@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { errorMessage, formatCost, microToDollars, dollarsToMicro } from '../utils/format'
-import type { Model, ModelUsageEntry, UpdateLimitsRequest } from '../client'
+import type { ModelUsageEntry, UpdateLimitsRequest } from '../client'
 import type { KeyModelUsageResponse } from '../composables/useKeys'
 
 const props = defineProps<{
   keyId: string
-  availableModels: Model[]
   loadKeyModelUsage: (id: string) => Promise<KeyModelUsageResponse>
   setModelLimits: (keyId: string, model: string, limits: UpdateLimitsRequest) => Promise<void>
   removeModelLimits: (keyId: string, model: string) => Promise<void>
@@ -16,15 +15,6 @@ const props = defineProps<{
     type: 'fiveHour' | 'weekly' | 'total' | 'all',
   ) => Promise<void>
 }>()
-
-// Build a lookup map from model id to pricing
-const priceMap = computed(() => {
-  const map: Record<string, Model> = {}
-  for (const m of props.availableModels) {
-    map[m.id] = m
-  }
-  return map
-})
 
 const toast = useToast()
 const entries = ref<ModelUsageEntry[]>([])
@@ -60,38 +50,6 @@ function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
   return n.toString()
-}
-
-// Calculate cost in dollars for tokens at a given $/MTok price
-function tokenCost(tokens: number, pricePerMTok: number): number {
-  return (tokens * pricePerMTok) / 1_000_000
-}
-
-function formatDollars(dollars: number): string {
-  if (dollars === 0) return ''
-  if (dollars >= 100) return `$${dollars.toFixed(0)}`
-  if (dollars >= 1) return `$${dollars.toFixed(2)}`
-  if (dollars >= 0.01) return `$${dollars.toFixed(3)}`
-  return `$${dollars.toFixed(4)}`
-}
-
-// Total cost for a window period
-function windowCost(entry: ModelUsageEntry, window: 'fiveHour' | 'weekly' | 'total'): string {
-  const model = priceMap.value[entry.model]
-  if (!model) return ''
-  const w = entry[window]
-  const total =
-    tokenCost(w.input, model.inputPrice) +
-    tokenCost(w.output, model.outputPrice) +
-    tokenCost(w.cacheRead, model.cacheReadPrice) +
-    tokenCost(w.cacheWrite, model.cacheWritePrice)
-  return formatDollars(total)
-}
-
-// Cost string for a single token type
-function lineCost(tokens: number, pricePerMTok: number): string {
-  if (tokens === 0) return ''
-  return formatDollars(tokenCost(tokens, pricePerMTok))
 }
 
 function startEdit(entry: ModelUsageEntry) {
@@ -229,54 +187,21 @@ function toggleExpanded() {
               <span class="text-muted uppercase">{{
                 window === 'fiveHour' ? '5-HOUR' : window
               }}</span>
-              <span v-if="windowCost(entry, window)" class="font-mono font-semibold text-primary">{{
-                windowCost(entry, window)
+              <span class="font-mono font-semibold text-primary">{{
+                formatCost(entry[window].costMicrodollars)
               }}</span>
             </div>
             <div class="space-y-0.5">
-              <div>
-                In: <span class="font-mono">{{ formatTokens(entry[window].input) }}</span
-                ><span
-                  v-if="lineCost(entry[window].input, priceMap[entry.model]?.inputPrice ?? 0)"
-                  class="text-muted ml-1"
-                  >({{
-                    lineCost(entry[window].input, priceMap[entry.model]?.inputPrice ?? 0)
-                  }})</span
-                >
-              </div>
-              <div>
-                Out: <span class="font-mono">{{ formatTokens(entry[window].output) }}</span
-                ><span
-                  v-if="lineCost(entry[window].output, priceMap[entry.model]?.outputPrice ?? 0)"
-                  class="text-muted ml-1"
-                  >({{
-                    lineCost(entry[window].output, priceMap[entry.model]?.outputPrice ?? 0)
-                  }})</span
-                >
-              </div>
-              <div>
-                Cache R: <span class="font-mono">{{ formatTokens(entry[window].cacheRead) }}</span
-                ><span
-                  v-if="
-                    lineCost(entry[window].cacheRead, priceMap[entry.model]?.cacheReadPrice ?? 0)
-                  "
-                  class="text-muted ml-1"
-                  >({{
-                    lineCost(entry[window].cacheRead, priceMap[entry.model]?.cacheReadPrice ?? 0)
-                  }})</span
-                >
-              </div>
-              <div>
-                Cache W: <span class="font-mono">{{ formatTokens(entry[window].cacheWrite) }}</span
-                ><span
-                  v-if="
-                    lineCost(entry[window].cacheWrite, priceMap[entry.model]?.cacheWritePrice ?? 0)
-                  "
-                  class="text-muted ml-1"
-                  >({{
-                    lineCost(entry[window].cacheWrite, priceMap[entry.model]?.cacheWritePrice ?? 0)
-                  }})</span
-                >
+              <div
+                v-for="(label, field) in {
+                  input: 'In',
+                  output: 'Out',
+                  cacheRead: 'Cache R',
+                  cacheWrite: 'Cache W',
+                }"
+                :key="field"
+              >
+                {{ label }}: <span class="font-mono">{{ formatTokens(entry[window][field]) }}</span>
               </div>
             </div>
             <div

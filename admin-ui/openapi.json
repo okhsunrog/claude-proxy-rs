@@ -2459,7 +2459,7 @@
       "TokenBreakdown": {
         "type": "object",
         "description": "4-type token breakdown for display",
-        "required": ["input", "output", "cacheRead", "cacheWrite"],
+        "required": ["input", "output", "cacheRead", "cacheWrite", "costMicrodollars"],
         "properties": {
           "cacheRead": {
             "type": "integer",
@@ -2469,6 +2469,12 @@
           "cacheWrite": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "costMicrodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Actual recorded cost, not an estimate at today's prices.",
             "minimum": 0
           },
           "input": {
@@ -2524,6 +2530,15 @@
             "description": "Cost in current 5-hour window (microdollars)",
             "default": 0,
             "minimum": 0
+          },
+          "tokenCounts": {
+            "$ref": "#/components/schemas/WindowTotals",
+            "description": "Actual token counts in the key windows, independent of per-model resets.",
+            "default": {
+              "fiveHour": 0,
+              "weekly": 0,
+              "total": 0
+            }
           },
           "totalTokens": {
             "type": "integer",
@@ -2654,6 +2669,27 @@
         "properties": {
           "configured": {
             "type": "boolean"
+          }
+        }
+      },
+      "WindowTotals": {
+        "type": "object",
+        "required": ["fiveHour", "weekly", "total"],
+        "properties": {
+          "fiveHour": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "weekly": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       }

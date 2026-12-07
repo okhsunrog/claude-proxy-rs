@@ -29,10 +29,20 @@ pub struct TokenLimits {
     pub total_limit: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowTotals {
+    pub five_hour: u64,
+    pub weekly: u64,
+    pub total: u64,
+}
+
 /// Current token usage for a client key (derived from per-model aggregation)
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// Actual token counts in the key windows, independent of per-model resets.
+    pub token_counts: WindowTotals,
     /// Cost in current 5-hour window (microdollars)
     #[serde(rename = "fiveHourTokens")]
     pub five_hour_tokens: u64,
@@ -114,6 +124,7 @@ fn row_to_client_key(row: ClientKeyRow) -> ClientKey {
         },
         // Usage is derived via aggregation — zero here, populated separately
         usage: TokenUsage {
+            token_counts: WindowTotals::default(),
             five_hour_tokens: 0,
             five_hour_reset_at: i64_to_u64(row.five_hour_reset_at),
             weekly_tokens: 0,
