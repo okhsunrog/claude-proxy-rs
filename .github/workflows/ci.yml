@@ -26,7 +26,7 @@ jobs:
 
       - run: mkdir -p admin-ui/dist
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
   sqlx:

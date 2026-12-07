@@ -193,7 +193,10 @@ mod tests {
 
     impl io::Write for LogOutput {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            self.0
+                .lock()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .extend_from_slice(bytes);
             Ok(bytes.len())
         }
 

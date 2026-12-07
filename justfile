@@ -30,7 +30,7 @@ test:
 # Run all checks (fmt, clippy, tests, frontend)
 check:
     cargo fmt --check
-    cargo clippy -- -D warnings
+    cargo clippy --all-targets -- -D warnings
     cargo test
     cd admin-ui && vp check
 
@@ -40,7 +40,7 @@ fmt:
 
 # Lint
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --all-targets -- -D warnings
     cd admin-ui && vp lint
 
 # Regenerate sqlx compile-time query metadata after changing SQL.

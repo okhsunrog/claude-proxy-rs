@@ -7,20 +7,20 @@ async fn key_policy_regressions() -> anyhow::Result<()> {
     let store = ClientKeysStore::new();
     let key = store.create("test".into()).await?;
     let id = &key.id;
-    assert!(store.is_model_allowed(id, "a").await?);
+    anyhow::ensure!(store.is_model_allowed(id, "a").await?);
     store.set_allowed_models(id, vec!["a".into()]).await?;
     // A duplicate aborts the replacement; the old policy must survive intact.
     let failed = store
         .set_allowed_models(id, vec!["b".into(), "b".into()])
         .await;
-    assert!(matches!(failed, Err(ProxyError::Database { .. })));
-    assert!(store.is_model_allowed(id, "a").await?);
-    assert!(!store.is_model_allowed(id, "b").await?);
+    anyhow::ensure!(matches!(failed, Err(ProxyError::Database { .. })));
+    anyhow::ensure!(store.is_model_allowed(id, "a").await?);
+    anyhow::ensure!(!store.is_model_allowed(id, "b").await?);
     store.set_allowed_models(id, vec!["b".into()]).await?;
-    assert!(!store.is_model_allowed(id, "a").await?);
-    assert!(store.is_model_allowed(id, "b").await?);
+    anyhow::ensure!(!store.is_model_allowed(id, "a").await?);
+    anyhow::ensure!(store.is_model_allowed(id, "b").await?);
     store.set_allowed_models(id, vec![]).await?;
-    assert!(store.is_model_allowed(id, "a").await?);
+    anyhow::ensure!(store.is_model_allowed(id, "a").await?);
     model_window_costs(&store, id).await?;
     let windows = SubscriptionState::default();
     store
@@ -36,17 +36,17 @@ async fn key_policy_regressions() -> anyhow::Result<()> {
         .check_limits(id, &windows)
         .await
         .expect_err("zero budget");
-    assert!(matches!(exceeded, ProxyError::RateLimitExceeded(_)));
-    assert_eq!(exceeded.to_openai_response().status(), 429);
+    anyhow::ensure!(matches!(exceeded, ProxyError::RateLimitExceeded(_)));
+    anyhow::ensure!(exceeded.to_openai_response().status() == 429);
     db::get_conn().await?.close().await;
     for result in [
         store.check_limits(id, &windows).await,
         store.check_model_limits(id, "a", &windows).await,
     ] {
         let error = result.expect_err("closed test database");
-        assert!(matches!(error, ProxyError::Database { .. }));
-        assert_eq!(error.to_openai_response().status(), 500);
-        assert_eq!(error.to_anthropic_response().status(), 500);
+        anyhow::ensure!(matches!(error, ProxyError::Database { .. }));
+        anyhow::ensure!(error.to_openai_response().status() == 500);
+        anyhow::ensure!(error.to_anthropic_response().status() == 500);
     }
     Ok(())
 }
