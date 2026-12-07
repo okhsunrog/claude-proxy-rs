@@ -316,6 +316,7 @@ struct UsageGuard<F: FnOnce(llm_relay::Usage)> {
     usage: Option<llm_relay::Usage>,
     finish: Option<F>,
 }
+
 impl<F: FnOnce(llm_relay::Usage)> Drop for UsageGuard<F> {
     fn drop(&mut self) {
         if let (Some(usage), Some(finish)) = (self.usage.take(), self.finish.take()) {
@@ -323,6 +324,7 @@ impl<F: FnOnce(llm_relay::Usage)> Drop for UsageGuard<F> {
         }
     }
 }
+
 fn attach_warning(response: &mut Response, warning: &str) {
     if !warning.is_empty()
         && let Ok(value) = warning.parse()
@@ -332,6 +334,7 @@ fn attach_warning(response: &mut Response, warning: &str) {
             .insert("x-proxy-compatibility-warnings", value);
     }
 }
+
 fn tracked_events<E: std::fmt::Display + Send + 'static>(
     body: impl Stream<Item = Result<Bytes, E>> + Send,
     finish: impl FnOnce(llm_relay::Usage) + Send,
@@ -341,25 +344,28 @@ fn tracked_events<E: std::fmt::Display + Send + 'static>(
         usage: None,
         finish: Some(finish),
     };
-    async_stream::stream! {
-        let mut guard=guard;
-        let mut decoder=Decoder::default();
-        let mut events=pin!(body.eventsource());
+    async_stream::try_stream! {
+        let mut guard = guard;
+        let mut decoder = Decoder::default();
+        let mut events = pin!(body.eventsource());
         loop {
-            let next=tokio::time::timeout(Duration::from_secs(90),events.next()).await;
-            let event=match next {
-                Ok(Some(Ok(e)))=>e,
-                Ok(None)=>{yield Err(io::Error::other("ChatGPT stream ended before completion"));return;},
-                Ok(Some(Err(_error)))=>{yield Err(io::Error::other("Invalid or interrupted ChatGPT event stream"));return;},
-                Err(_error)=>{yield Err(io::Error::other("ChatGPT stream timed out"));return;},
-            };
-            let raw:Value=match serde_json::from_str(&event.data) { Ok(v)=>v,Err(_error)=>{yield Err(io::Error::other("Invalid ChatGPT event JSON"));return;} };
+            let event = tokio::time::timeout(Duration::from_secs(90), events.next())
+                .await
+                .map_err(|_error| io::Error::other("ChatGPT stream timed out"))?
+                .ok_or_else(|| io::Error::other("ChatGPT stream ended before completion"))?
+                .map_err(|_error| io::Error::other("Invalid or interrupted ChatGPT event stream"))?;
+            let raw: Value = serde_json::from_str(&event.data)
+                .map_err(|_error| io::Error::other("Invalid ChatGPT event JSON"))?;
             observe(&raw);
-            let decoded=decoder.decode(raw);
-            guard.usage=decoder.usage().cloned();
-            match decoded {
-                Ok(decoded)=> {let terminal=matches!(decoded.event,Event::Finish(_));yield Ok(decoded);if terminal{return;}},
-                Err(e)=>{yield Err(io::Error::other(e));return;},
+
+            let decoded = decoder.decode(raw);
+            // Failed terminal events may carry billable usage too.
+            guard.usage = decoder.usage().cloned();
+            let decoded = decoded.map_err(io::Error::other)?;
+            let terminal = matches!(decoded.event, Event::Finish(_));
+            yield decoded;
+            if terminal {
+                return;
             }
         }
     }
@@ -370,23 +376,42 @@ fn wire_stream(
     mut encoder: Encoder,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
     async_stream::stream! {
-        let mut events=pin!(events);
-        let mut keepalive=tokio::time::interval(Duration::from_secs(15));keepalive.tick().await;
+        let mut events = pin!(events);
+        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+        keepalive.tick().await;
         loop {
-            tokio::select! { biased;
-                next=events.next()=>match next {
-                    Some(Ok(decoded))=> {
-                        let terminal=matches!(decoded.event,Event::Finish(_));
-                        match encoder.encode(&decoded) {
-                            Ok(frames)=>for frame in frames {yield Ok(Bytes::from(frame.sse()));},
-                            Err(e)=>{yield Ok(Bytes::from(encoder.error(&e).sse()));return;},
-                        }
-                        if terminal {if encoder.needs_done_sentinel(){yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));}return;}
-                    },
-                    Some(Err(e))=>{yield Ok(Bytes::from(encoder.error(&e.to_string()).sse()));return;},
-                    None=>return,
-                },
-                _=keepalive.tick()=>yield Ok(Bytes::from_static(b": keep-alive\n\n")),
+            let next = tokio::select! {
+                biased;
+                next = events.next() => next,
+                _ = keepalive.tick() => {
+                    yield Ok(Bytes::from_static(b": keep-alive\n\n"));
+                    continue;
+                }
+            };
+            let decoded = match next {
+                Some(Ok(decoded)) => decoded,
+                Some(Err(error)) => {
+                    yield Ok(Bytes::from(encoder.error(&error.to_string()).sse()));
+                    return;
+                }
+                None => return,
+            };
+            match encoder.encode(&decoded) {
+                Ok(frames) => {
+                    for frame in frames {
+                        yield Ok(Bytes::from(frame.sse()));
+                    }
+                }
+                Err(error) => {
+                    yield Ok(Bytes::from(encoder.error(&error).sse()));
+                    return;
+                }
+            }
+            if matches!(decoded.event, Event::Finish(_)) {
+                if encoder.needs_done_sentinel() {
+                    yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+                return;
             }
         }
     }
