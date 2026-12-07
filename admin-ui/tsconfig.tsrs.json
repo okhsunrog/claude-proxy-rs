@@ -1,0 +1,5 @@
+{
+  // Keep external mapper execution opt-in: the Vite+ linter reads tsconfig.app.json.
+  "extends": "./tsconfig.app.json",
+  "contentMappers": [{ "package": "vize", "extensions": [".vue"] }]
+}

@@ -80,3 +80,6 @@ jobs:
 
       - run: vp check
         working-directory: admin-ui
+
+      - run: vp run build
+        working-directory: admin-ui

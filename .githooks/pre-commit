@@ -1,2 +1,2 @@
 #!/bin/sh
-cd admin-ui && vp staged && vp exec vue-tsc --build
+cd admin-ui && vp staged && vp run typecheck:tsrs

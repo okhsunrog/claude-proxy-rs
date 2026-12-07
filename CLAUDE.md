@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 just run              # Run dev server (cargo run)
 just build            # Build release binary (builds admin UI first, then cargo build --release)
-just build-ui         # Build admin UI only (vp install + vue-tsc + vp build)
+just build-ui         # Build admin UI only (vp install + tsrs + Vize)
 just test             # Run Rust unit tests (cargo test)
 just check            # Full check: cargo fmt --check, clippy -D warnings, cargo test, vp check
 just fmt              # Format Rust code
@@ -76,7 +76,7 @@ Vue 3 + TypeScript SPA using Nuxt UI v4, Tailwind CSS v4, and Vite+ (unified too
 ```bash
 cd admin-ui && vp install        # Install dependencies
 cd admin-ui && vp dev            # Dev server on port 5173 (proxies API to backend)
-cd admin-ui && vp exec vue-tsc --build && vp build  # Production build
+cd admin-ui && vp run build  # Production build
 cd admin-ui && vp check          # Format + lint + type checks
 cd admin-ui && vp lint           # Lint only
 cd admin-ui && vp fmt src/       # Format only

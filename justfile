@@ -13,7 +13,7 @@ run:
 
 # Build admin UI
 build-ui:
-    cd admin-ui && vp install && vp exec vue-tsc --build && vp build
+    cd admin-ui && vp install && vp run build
 
 # Build release binary (includes embedded UI)
 build: build-ui
@@ -33,6 +33,7 @@ check:
     cargo clippy --all-targets -- -D warnings
     cargo test
     cd admin-ui && vp check
+    cd admin-ui && vp run typecheck:tsrs
 
 # Format code
 fmt:

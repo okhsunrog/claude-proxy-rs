@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
-    "build": "vp exec vue-tsc --build && vp build",
+    "typecheck:tsrs": "tsrs --runExternalCode --noEmit -p tsconfig.tsrs.json && tsrs --noEmit -p tsconfig.node.json",
+    "build": "vp run typecheck:tsrs && vp build",
     "preview": "vp preview",
     "openapi-ts": "openapi-ts"
   },
@@ -22,14 +23,14 @@
     "@hey-api/openapi-ts": "^0.99.0",
     "@tsconfig/node24": "^24.0.6",
     "@types/node": "^26.6.11",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vizejs/vite-plugin": "0.859.0",
     "@vue/tsconfig": "^0.9.1",
     "jiti": "^2.7.0",
-    "typescript": "^6.0.3",
+    "tsrs": "7.1.0-rc.1",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
     "vite-plugin-vue-devtools": "^8.2.1",
     "vite-plus": "1.9.0",
-    "vue-tsc": "^3.4.1"
+    "vize": "0.859.0"
   },
   "engines": {
     "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
