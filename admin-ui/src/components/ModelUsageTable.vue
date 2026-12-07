@@ -16,6 +16,19 @@ const props = defineProps<{
   ) => Promise<void>
 }>()
 
+const usageWindows = [
+  { key: 'fiveHour', label: '5-HOUR', limitKey: 'fiveHourLimit' },
+  { key: 'weekly', label: 'weekly', limitKey: 'weeklyLimit' },
+  { key: 'total', label: 'total', limitKey: 'totalLimit' },
+] as const
+
+const tokenLabels = {
+  input: 'In',
+  output: 'Out',
+  cacheRead: 'Cache R',
+  cacheWrite: 'Cache W',
+} as const
+
 const toast = useToast()
 const entries = ref<ModelUsageEntry[]>([])
 const isLoading = ref(true)
@@ -179,39 +192,25 @@ function toggleExpanded() {
         <!-- Token breakdown -->
         <div class="grid grid-cols-3 gap-2 text-xs">
           <div
-            v-for="window in ['fiveHour', 'weekly', 'total'] as const"
-            :key="window"
+            v-for="{ key, label, limitKey } in usageWindows"
+            :key="key"
             class="rounded bg-elevated p-2"
           >
             <div class="flex items-baseline justify-between mb-1">
-              <span class="text-muted uppercase">{{
-                window === 'fiveHour' ? '5-HOUR' : window
-              }}</span>
+              <span class="text-muted uppercase">{{ label }}</span>
               <span class="font-mono font-semibold text-primary">{{
-                formatCost(entry[window].costMicrodollars)
+                formatCost(entry[key].costMicrodollars)
               }}</span>
             </div>
             <div class="space-y-0.5">
-              <div
-                v-for="(label, field) in {
-                  input: 'In',
-                  output: 'Out',
-                  cacheRead: 'Cache R',
-                  cacheWrite: 'Cache W',
-                }"
-                :key="field"
-              >
-                {{ label }}: <span class="font-mono">{{ formatTokens(entry[window][field]) }}</span>
+              <div v-for="(tokenLabel, field) in tokenLabels" :key="field">
+                {{ tokenLabel }}:
+                <span class="font-mono">{{ formatTokens(entry[key][field]) }}</span>
               </div>
             </div>
-            <div
-              v-if="entry.limits[`${window}Limit` as keyof typeof entry.limits]"
-              class="mt-1 pt-1 border-t border-default"
-            >
+            <div v-if="entry.limits[limitKey]" class="mt-1 pt-1 border-t border-default">
               Limit:
-              <span class="font-semibold">{{
-                formatCost(entry.limits[`${window}Limit` as keyof typeof entry.limits] as number)
-              }}</span>
+              <span class="font-semibold">{{ formatCost(entry.limits[limitKey]) }}</span>
             </div>
           </div>
         </div>
