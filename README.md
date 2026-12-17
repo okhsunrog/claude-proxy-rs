@@ -93,6 +93,14 @@ Provider-marked refusals are logged as `upstream_refusal` at info level, even wi
 
 All data (OAuth credentials, API keys, usage) is stored in PostgreSQL. Configure the connection with `CLAUDE_PROXY_DATABASE_URL` or `DATABASE_URL`.
 
+OAuth refresh history is recorded in the service journal at info level. Run
+`journalctl -u claude-proxy --utc --grep='OAuth (refresh|invalid grant|code exchange)'`
+to inspect the trigger (expiry or HTTP 401), status, latency, lifetime and whether
+the refresh token rotated. Retention follows journald settings. Error descriptions
+are classified into fixed hints, never logged verbatim. Only an exact
+`invalid_grant` on HTTP 400 or 401 can clear a matching saved grant. Delayed
+responses cannot delete or overwrite a newer token pair.
+
 SQL queries use `sqlx::query!`/`query_as!` compile-time checks. The generated `.sqlx/` metadata is committed so normal builds and CI do not need database access. After changing SQL, run this with `DATABASE_URL` pointing at a PostgreSQL schema matching `migrations/`:
 
 ```bash

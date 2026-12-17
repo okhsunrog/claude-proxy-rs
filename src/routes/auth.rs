@@ -277,10 +277,10 @@ pub async fn send_with_reauth(
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(response);
     }
-    tracing::info!("Anthropic returned 401, force-refreshing OAuth token and retrying");
+    tracing::info!("Anthropic returned 401, checking OAuth credentials before retry");
     let token = state
         .oauth
-        .force_refresh()
+        .refresh_after_unauthorized(token)
         .await
         .map_err(ProxyError::OAuthError)?
         .ok_or(ProxyError::NoAuthConfigured)?;

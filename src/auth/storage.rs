@@ -210,25 +210,36 @@ impl AuthStore {
         Ok(row.is_some())
     }
 
+    // A network response can arrive after logout, reconnect, or rotation by
+    // another process. Compare both tokens in the mutation itself, not a SELECT.
+    pub async fn remove_if_current(
+        &self,
+        provider: &str,
+        access: &str,
+        refresh: &str,
+    ) -> Result<bool, ProxyError> {
+        let conn = db::get_conn().await?;
+        let result = sqlx::query!(
+            "DELETE FROM auth WHERE provider = $1 AND auth_type = 'oauth' AND access_token = $2 AND refresh_token = $3",
+            provider, access, refresh,
+        ).execute(&conn).await.db_context("Failed to remove invalid grant")?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn update_tokens(
         &self,
         provider: &str,
-        access: String,
-        refresh: String,
+        previous: (&str, &str),
+        access: &str,
+        refresh: &str,
         expires: u64,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<bool, ProxyError> {
         let conn = db::get_conn().await?;
-        sqlx::query!(
-            "UPDATE auth SET access_token = $1, refresh_token = $2, expires_at = $3 WHERE provider = $4 AND auth_type = 'oauth'",
-            access.as_str(),
-            refresh.as_str(),
-            expires as i64,
-            provider,
-        )
-        .execute(&conn)
-        .await
-        .db_context("Failed to update tokens")?;
-        Ok(())
+        let result = sqlx::query!(
+            "UPDATE auth SET access_token = $1, refresh_token = $2, expires_at = $3 WHERE provider = $4 AND auth_type = 'oauth' AND access_token = $5 AND refresh_token = $6",
+            access, refresh, expires as i64, provider, previous.0, previous.1,
+        ).execute(&conn).await.db_context("Failed to update tokens")?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Update just the session_key of a stored WebSession. Used when the

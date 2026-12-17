@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM auth WHERE provider = $1 AND auth_type = 'oauth' AND access_token = $2 AND refresh_token = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a28712413ae917830722bfc7338b8c6f7a22b47185dc1efa0213fb0b6276da4"
+}

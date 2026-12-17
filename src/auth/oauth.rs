@@ -10,7 +10,7 @@ use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock};
-use tracing::warn;
+use tracing::{info, warn};
 use urlencoding::encode;
 
 use super::storage::{Auth, AuthStore};
@@ -38,6 +38,64 @@ struct TokenResponse {
     account: Option<serde_json::Value>,
 }
 
+impl TokenResponse {
+    fn expiry(&self) -> Result<u64, &'static str> {
+        self.expires_in
+            .checked_mul(1000)
+            .and_then(|ttl| now_millis().checked_add(ttl))
+            .filter(|expires| {
+                i64::try_from(*expires).is_ok()
+                    && self.expires_in > 0
+                    && !self.access_token.is_empty()
+                    && !self.refresh_token.is_empty()
+            })
+            .ok_or("Invalid OAuth credentials or lifetime")
+    }
+}
+
+// Never log arbitrary server text, JSON fields or the submitted credentials.
+// Descriptions are hints only. Only the exact OAuth error code controls deletion.
+fn failure_details(body: &[u8]) -> (&'static str, &'static str) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return ("non_json", "unspecified");
+    };
+    let code = match value.get("error").and_then(serde_json::Value::as_str) {
+        Some("invalid_grant") => "invalid_grant",
+        Some("invalid_client") => "invalid_client",
+        Some("invalid_scope") => "invalid_scope",
+        Some("invalid_request") => "invalid_request",
+        Some("unauthorized_client") => "unauthorized_client",
+        Some("unsupported_grant_type") => "unsupported_grant_type",
+        Some("temporarily_unavailable") => "temporarily_unavailable",
+        Some("server_error") => "server_error",
+        Some("access_denied") => "access_denied",
+        _ => "unknown",
+    };
+    let description = value
+        .get("error_description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let hint = match (
+        description.contains("expired"),
+        description.contains("revoked"),
+        description.contains("reused")
+            || description.contains("already used")
+            || description.contains("rotated"),
+    ) {
+        (true, false, false) => "expired",
+        (false, true, false) => "revoked",
+        (false, false, true) => "reuse_or_rotation",
+        (false, false, false) => "unspecified",
+        _ => "ambiguous",
+    };
+    (code, hint)
+}
+
+fn invalid_grant(status: reqwest::StatusCode, code: &str) -> bool {
+    matches!(status.as_u16(), 400 | 401) && code == "invalid_grant"
+}
+
 fn account_uuid_from_value(value: &serde_json::Value) -> Option<String> {
     value
         .get("uuid")
@@ -45,6 +103,25 @@ fn account_uuid_from_value(value: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .map(str::to_owned)
+}
+
+struct Rotation {
+    before: [u8; 32],
+    after: [u8; 32],
+}
+
+impl Rotation {
+    fn new(before: &str, after: &str) -> Self {
+        Self {
+            before: Sha256::digest(before).into(),
+            after: Sha256::digest(after).into(),
+        }
+    }
+
+    fn matches(&self, rejected: &str, current: &str) -> bool {
+        self.before == <[u8; 32]>::from(Sha256::digest(rejected))
+            && self.after == <[u8; 32]>::from(Sha256::digest(current))
+    }
 }
 
 struct PendingFlow {
@@ -55,11 +132,14 @@ struct PendingFlow {
 
 pub struct OAuthManager {
     client: Client,
+    token_url: String,
     pending: RwLock<Option<PendingFlow>>,
     auth_store: Arc<AuthStore>,
     /// Prevents concurrent token refreshes (Anthropic rotates refresh tokens,
     /// so two simultaneous refreshes would invalidate each other).
-    refresh_lock: Mutex<()>,
+    /// Remember only the last successful transition, so a delayed 401 cannot
+    /// replay a request under an unrelated account after a new login.
+    refresh_lock: Mutex<Option<Rotation>>,
     account_cache: Mutex<Option<(String, Option<String>, Instant)>>,
 }
 
@@ -67,9 +147,10 @@ impl OAuthManager {
     pub fn new(client: Client, auth_store: Arc<AuthStore>) -> Self {
         Self {
             client,
+            token_url: TOKEN_URL.into(),
             pending: RwLock::new(None),
             auth_store,
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(None),
             account_cache: Mutex::new(None),
         }
     }
@@ -125,7 +206,7 @@ impl OAuthManager {
 
         let response = self
             .client
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -134,16 +215,17 @@ impl OAuthManager {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(format!("Token exchange failed ({}): {}", status, text));
+            let (code, hint) = failure_details(&response.bytes().await.unwrap_or_default());
+            warn!(%status, code, hint, "OAuth code exchange rejected");
+            return Err(format!("Token exchange failed ({status}): {code} ({hint})"));
         }
 
         let token = response
             .json::<TokenResponse>()
             .await
-            .map_err(|e| format!("Failed to parse token response: {}", e))?;
+            .map_err(|_err| "Invalid OAuth token exchange response")?;
 
-        let expires = now_millis() + (token.expires_in * 1000);
+        let expires = token.expiry()?;
         let account_id = token.account.as_ref().and_then(account_uuid_from_value);
 
         self.auth_store
@@ -229,58 +311,86 @@ impl OAuthManager {
             .ok_or_else(|| "No OAuth flow in progress".into())
     }
 
-    async fn do_refresh(&self, refresh: String) -> Result<Option<String>, String> {
+    async fn do_refresh(
+        &self,
+        access: &str,
+        refresh: &str,
+        trigger: &'static str,
+        rotation: &mut Option<Rotation>,
+    ) -> Result<Option<String>, String> {
+        let started = Instant::now();
         let body = json!({
             "grant_type": "refresh_token",
             "refresh_token": refresh,
             "client_id": CLIENT_ID,
             "scope": REFRESH_SCOPES,
         });
-
         let response = self
             .client
-            .post(TOKEN_URL)
-            .header("Content-Type", "application/json")
+            .post(&self.token_url)
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Failed to refresh token: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-
-            // If the refresh token is invalid (e.g. rotated or revoked),
-            // clear the stale credentials so the UI shows "Connect" instead
-            // of endlessly failing.
-            if text.contains("invalid_grant") {
-                warn!("OAuth refresh token is invalid, clearing stale credentials");
-                if let Err(e) = self.auth_store.remove("anthropic").await {
-                    warn!("Failed to clear stale OAuth credentials: {e}");
+            .map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "connect"
+                } else {
+                    "transport"
+                };
+                warn!(trigger, reason, "OAuth refresh failed");
+                format!("OAuth refresh failed: {reason}")
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let (code, hint) = failure_details(&response.bytes().await.unwrap_or_default());
+            warn!(trigger, %status, code, hint, elapsed_ms = started.elapsed().as_millis(), "OAuth refresh rejected");
+            if invalid_grant(status, code) {
+                let removed = self
+                    .auth_store
+                    .remove_if_current("anthropic", access, refresh)
+                    .await
+                    .map_err(|_err| "Failed to remove invalid OAuth credentials")?;
+                warn!(trigger, removed, "OAuth invalid grant cleanup");
+                if removed {
+                    return Ok(None);
                 }
-                return Ok(None);
+                // A new login may represent a different account. Never replay
+                // an in-flight request with a grant that won this race.
+                return Err("OAuth credentials changed during refresh".into());
             }
-
-            return Err(format!("Token refresh failed ({}): {}", status, text));
+            return Err(format!("Token refresh failed ({status}): {code} ({hint})"));
         }
-
-        let token = response
-            .json::<TokenResponse>()
-            .await
-            .map_err(|e| format!("Failed to parse refresh response: {}", e))?;
-
-        let new_expires = now_millis() + (token.expires_in * 1000);
-
-        self.auth_store
+        let token = response.json::<TokenResponse>().await.map_err(|_err| {
+            warn!(trigger, %status, "OAuth refresh returned malformed credentials");
+            "Invalid OAuth refresh response"
+        })?;
+        let new_expires = token.expiry().inspect_err(|_| {
+            warn!(trigger, %status, "OAuth refresh returned invalid credentials or lifetime");
+        })?;
+        let saved = self
+            .auth_store
             .update_tokens(
                 "anthropic",
-                token.access_token.clone(),
-                token.refresh_token,
+                (access, refresh),
+                &token.access_token,
+                &token.refresh_token,
                 new_expires,
             )
             .await
-            .map_err(|e| format!("Failed to save refreshed auth: {}", e))?;
-
+            .map_err(|_err| {
+                warn!(trigger, "OAuth refresh persistence failed");
+                "Failed to save refreshed credentials"
+            })?;
+        if !saved {
+            warn!(trigger, "OAuth refresh discarded after credentials changed");
+            return Err("OAuth credentials changed during refresh".into());
+        }
+        *rotation = Some(Rotation::new(access, &token.access_token));
+        info!(trigger, %status, expires_in_s = token.expires_in,
+            rotated = token.refresh_token != refresh, elapsed_ms = started.elapsed().as_millis(),
+            "OAuth refresh succeeded");
         Ok(Some(token.access_token))
     }
 
@@ -306,7 +416,7 @@ impl OAuthManager {
         }
 
         // Acquire the mutex so only one refresh happens at a time.
-        let _guard = self.refresh_lock.lock().await;
+        let mut rotation = self.refresh_lock.lock().await;
 
         // Re-check after acquiring the lock — another task may have already refreshed.
         let auth = match self.auth_store.get("anthropic").await {
@@ -328,27 +438,34 @@ impl OAuthManager {
             return Ok(Some(access));
         }
 
-        self.do_refresh(refresh).await
+        self.do_refresh(&access, &refresh, "expiry", &mut rotation)
+            .await
     }
 
-    /// Force a token refresh regardless of expiry. Used when Anthropic returns 401
-    /// to recover from server-side token revocation without waiting for local expiry.
-    pub async fn force_refresh(&self) -> Result<Option<String>, String> {
-        let _guard = self.refresh_lock.lock().await;
-
-        let auth = match self.auth_store.get("anthropic").await {
-            Some(auth) => auth,
-            None => return Ok(None),
-        };
-
-        let refresh = match auth {
-            Auth::OAuth { refresh, .. } => refresh,
-            Auth::Api { key } => return Ok(Some(key)),
-            Auth::WellKnown { token, .. } => return Ok(Some(token)),
-            Auth::WebSession { .. } => return Ok(None),
-        };
-
-        self.do_refresh(refresh).await
+    /// Concurrent 401s for the same access token require only one rotation.
+    pub async fn refresh_after_unauthorized(
+        &self,
+        rejected: &str,
+    ) -> Result<Option<String>, String> {
+        let mut rotation = self.refresh_lock.lock().await;
+        match self.auth_store.get("anthropic").await {
+            Some(Auth::OAuth {
+                access, refresh, ..
+            }) if access == rejected => {
+                self.do_refresh(&access, &refresh, "http_401", &mut rotation)
+                    .await
+            }
+            Some(Auth::OAuth { access, .. })
+                if rotation
+                    .as_ref()
+                    .is_some_and(|r| r.matches(rejected, &access)) =>
+            {
+                info!("OAuth refresh skipped for superseded 401");
+                Ok(Some(access))
+            }
+            Some(_) => Err("OAuth credentials changed since the rejected request".into()),
+            None => Ok(None),
+        }
     }
 
     pub async fn logout(&self) -> Result<(), ProxyError> {
@@ -372,6 +489,127 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_errors_are_classified_without_echoing_provider_data() {
+        let body = br#"{"error":"invalid_grant","error_description":"token secret expired or revoked","refresh_token":"secret"}"#;
+        assert_eq!(failure_details(body), ("invalid_grant", "ambiguous"));
+        assert_eq!(
+            failure_details(br#"{"error":"secret","error_description":"secret already used"}"#),
+            ("unknown", "reuse_or_rotation")
+        );
+        assert_eq!(
+            failure_details(b"secret invalid_grant"),
+            ("non_json", "unspecified")
+        );
+        assert!(!invalid_grant(
+            reqwest::StatusCode::BAD_REQUEST,
+            failure_details(br#"{"error":"invalid_request","message":"invalid_grant"}"#).0
+        ));
+        assert!(!invalid_grant(
+            reqwest::StatusCode::BAD_GATEWAY,
+            "invalid_grant"
+        ));
+        assert!(invalid_grant(
+            reqwest::StatusCode::BAD_REQUEST,
+            "invalid_grant"
+        ));
+    }
+
+    #[test]
+    fn delayed_401_only_reuses_the_successor_of_the_rejected_token() {
+        let rotation = Rotation::new("old", "new");
+        assert!(rotation.matches("old", "new"));
+        assert!(!rotation.matches("old", "reconnected"));
+        assert!(!rotation.matches("unrelated", "new"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Run alone with a disposable PostgreSQL database in PROXY_TEST_DATABASE_URL"]
+    async fn refresh_races_preserve_new_login() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::db::init_db(&std::env::var("PROXY_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(AuthStore::new());
+        assert!(
+            !store.has("anthropic").await.unwrap(),
+            "Requires an empty test database"
+        );
+        let grant = |access: &str, refresh: &str| Auth::OAuth {
+            access: access.into(),
+            refresh: refresh.into(),
+            expires: now_millis() + 600_000,
+            account_id: None,
+            enterprise_url: None,
+        };
+        store
+            .set("anthropic", grant("initial", "first"))
+            .await
+            .unwrap();
+        let mut manager =
+            OAuthManager::new(Client::builder().no_proxy().build().unwrap(), store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        manager.token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let db = store.clone();
+        let app = Router::new().route("/token",post(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let db = db.clone();
+            async move {
+                // A reconnect commits after the old refresh was sent but before
+                // its response arrives. Test both success and invalid_grant.
+                if n == 1 { db.set("anthropic", grant("replacement", "third")).await.unwrap(); }
+                if n == 2 { db.set("anthropic", grant("latest", "fourth")).await.unwrap(); }
+                if n >= 2 {
+                    return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant","error_description":"revoked secret"})));
+                }
+                (axum::http::StatusCode::OK, Json(json!({"access_token":"next","refresh_token":"second","expires_in":3600,"token_type":"Bearer"})))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (a, b) = tokio::join!(
+            manager.refresh_after_unauthorized("initial"),
+            manager.refresh_after_unauthorized("initial")
+        );
+        assert_eq!(a.unwrap().as_deref(), Some("next"));
+        assert_eq!(b.unwrap().as_deref(), Some("next"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            manager
+                .refresh_after_unauthorized("next")
+                .await
+                .unwrap_err(),
+            "OAuth credentials changed during refresh"
+        );
+        assert_eq!(
+            manager.refresh_if_needed().await.unwrap().as_deref(),
+            Some("replacement")
+        );
+        assert_eq!(
+            manager
+                .refresh_after_unauthorized("replacement")
+                .await
+                .unwrap_err(),
+            "OAuth credentials changed during refresh"
+        );
+        assert_eq!(
+            manager.refresh_if_needed().await.unwrap().as_deref(),
+            Some("latest")
+        );
+        assert!(
+            manager
+                .refresh_after_unauthorized("latest")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.has("anthropic").await.unwrap());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn callback_is_bound_to_latest_flow_and_consumed_once() {
