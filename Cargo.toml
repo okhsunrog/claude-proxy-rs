@@ -35,7 +35,7 @@ utoipa-axum = "0.3.0"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate"] }
 eventsource-stream = "0.2.3"
-wreq = { version = "6.0.0-rc.31", features = ["stream", "gzip", "brotli", "deflate", "zstd", "system-proxy"] }
+wreq = { version = "0.16.1", features = ["stream", "gzip", "brotli", "deflate", "zstd", "system-proxy", "webpki-roots", "tokio-rt"], git = "https://github.com/0x676e67/wreq", rev = "6e6a2d25a0201c5f77d190a8f86351345ac839b3", default-features = false }
 xxhash-rust = { version = "0.8.21", features = ["xxh64"] }
 httpdate = "1.0.3"
 
@@ -87,3 +87,11 @@ iter_not_returning_iterator = "warn"
 expl_impl_clone_on_copy = "warn"
 infallible_try_from = "warn"
 dbg_macro = "warn"
+
+[patch.crates-io]
+# Match wreq's lockfile for its HTTP/1 CONNECT support.
+netty = { git = "https://github.com/0x676e67/netty", rev = "921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f" }
+# Keep the bindings together. Published btls 0.5.6 lacks TLS ML-DSA support.
+btls = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }

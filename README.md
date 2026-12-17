@@ -493,9 +493,9 @@ The local CONNECT mock saw the same inference beta lists for Sonnet 4.6, Opus 4.
 and Haiku 4.5 as before. The small Sonnet fixture uses a dummy token, a custom
 system prompt and no tools. Native tools and environment text remain client-specific.
 
-The TLS baseline is Claude Code 2.1.326 running on macOS 14.8.9
+The TLS baseline is Claude Code 2.1.351 running on macOS 14.8.9
 x86_64 in a local QEMU/KVM guest. Capture provenance and normalized TLS fields are
-committed in `src/fixtures/claude-2.1.326-macos-x64-tls.json`. The capture uses a dummy
+committed in `src/fixtures/claude-2.1.351-macos-x64-tls.json`. The capture uses a dummy
 OAuth token, a first-party API URL, and a local CONNECT mock; authenticated upstream
 acceptance is not verified. Local wire tests check cipher suites, extension order,
 key-exchange groups and share sizes (including X25519MLKEM768), signature algorithms,
@@ -506,13 +506,12 @@ checksum against the client implementation. First-party prompt/request identifie
 and request classification headers are retained when supplied by a native client.
 Prepared diagnostic captures precede transport finalization; their billing checksum
 may differ from the final wire body. Count-token requests are not signed this way.
-On the 2.1.351 mock path, all four inference ClientHellos had the same JA3
-as the baseline but added signature schemes 0x0905, 0x0906 and 0x0904 at the
-front of extension 13 (1514 bytes versus 1508). The current TLS backend does
-not support those ML-DSA schemes in its TLS signature list, so the proxy
-retains the older list. The cold ClientHello test also compares the full non-random extension contents,
-SNI, record size/version, session-ID length and key-share sizes against a passive
-capture of a successful direct OAuth request from the VM. Inference defaults to a
+All four 2.1.351 inference ClientHellos retained the 2.1.326 JA3 but added
+ML-DSA-65, ML-DSA-87 and ML-DSA-44 at the front of extension 13 (1514 bytes
+versus 1508). The TLS client uses a pinned btls revision with BoringSSL support
+for these schemes. The cold ClientHello test compares the non-random extension
+contents, SNI, record size/version, session-ID length and key-share sizes
+against the local CONNECT captures. Inference defaults to a
 600-second timeout; explicit request timeouts and valid client timeout headers take
 precedence. Native retry counters and conversation session IDs are retained.
 Native tool timing (`x-claude-code-prev-tool-durations`) is forwarded too.

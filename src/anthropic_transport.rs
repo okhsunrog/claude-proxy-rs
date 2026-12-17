@@ -1,5 +1,5 @@
-//! macOS x64 inference transport, verified against a local 2.1.326 VM capture.
-//! See fixtures/claude-2.1.326-macos-x64-tls.json for capture provenance.
+//! macOS x64 inference transport, verified against a local 2.1.351 VM capture.
+//! See fixtures/claude-2.1.351-macos-x64-tls.json for capture provenance.
 //! Header identity and model-visible working context are separate concerns.
 //! Upstream profile attribution and MIT notice: licenses/CLIProxyAPI.txt.
 use std::time::{Duration, SystemTime};
@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use futures_util::TryStreamExt;
 use wreq::{
     header::OrigHeaderMap,
-    tls::{AlpnProtocol, ExtensionType as E, KeyShare, TlsOptions, TlsVersion},
+    tls::{AlpnProtocol, ExtensionType as E, KeyShare, Tls13Cipher, TlsOptions, TlsVersion},
 };
 
 #[cfg(test)]
@@ -59,7 +59,6 @@ fn tls_options() -> TlsOptions {
         .curves_list("X25519MLKEM768:X25519:P-256:P-384")
         .key_shares(vec![KeyShare::X25519_MLKEM768, KeyShare::X25519])
         .cipher_list(concat!(
-            "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:",
             "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:",
             "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:",
             "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
@@ -67,14 +66,34 @@ fn tls_options() -> TlsOptions {
             "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:",
             "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
         ))
-        .preserve_tls13_cipher_list(true)
-        .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1")
+        .tls13_cipher_list(vec![
+            Tls13Cipher::AES_128_GCM_SHA256,
+            Tls13Cipher::AES_256_GCM_SHA384,
+            Tls13Cipher::CHACHA20_POLY1305_SHA256,
+        ])
+        // The client offers ML-DSA-65, -87, then -44 before classical schemes.
+        .sigalgs_list(concat!(
+            "mldsa65:mldsa87:mldsa44:",
+            "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:",
+            "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:",
+            "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1"
+        ))
         .extension_permutation(vec![
-            E::SERVER_NAME, E::EXTENDED_MASTER_SECRET, E::RENEGOTIATE,
-            E::SUPPORTED_GROUPS, E::EC_POINT_FORMATS, E::SESSION_TICKET,
-            E::APPLICATION_LAYER_PROTOCOL_NEGOTIATION, E::STATUS_REQUEST,
-            E::SIGNATURE_ALGORITHMS, E::CERTIFICATE_TIMESTAMP, E::KEY_SHARE,
-            E::PSK_KEY_EXCHANGE_MODES, E::SUPPORTED_VERSIONS, E::PADDING, E::PRE_SHARED_KEY,
+            E::SERVER_NAME,
+            E::EXTENDED_MASTER_SECRET,
+            E::RENEGOTIATE,
+            E::SUPPORTED_GROUPS,
+            E::EC_POINT_FORMATS,
+            E::SESSION_TICKET,
+            E::APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
+            E::STATUS_REQUEST,
+            E::SIGNATURE_ALGORITHMS,
+            E::CERTIFICATE_TIMESTAMP,
+            E::KEY_SHARE,
+            E::PSK_KEY_EXCHANGE_MODES,
+            E::SUPPORTED_VERSIONS,
+            E::PADDING,
+            E::PRE_SHARED_KEY,
         ])
         .build()
 }
@@ -650,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn client_hello_matches_macos_vm_capture() {
         let reference: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/claude-2.1.326-macos-x64-tls.json"))
+            serde_json::from_str(include_str!("fixtures/claude-2.1.351-macos-x64-tls.json"))
                 .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = AnthropicTransport {

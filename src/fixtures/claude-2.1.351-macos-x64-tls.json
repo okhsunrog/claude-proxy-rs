@@ -44,6 +44,9 @@
     0
   ],
   "signature_algorithms": [
+    2309,
+    2310,
+    2308,
     1027,
     2052,
     1025,
@@ -76,16 +79,16 @@
     ]
   ],
   "provenance": {
-    "date": "2026-11-17",
-    "version": "2.1.326",
-    "binary_sha256": "bd8e26290f93353590b831600a7ced02d625018fbaa2a82d8817368d3e2d2f82",
+    "date": "2026-12-17",
+    "version": "2.1.351",
+    "binary_sha256": "28fc772f11e3ca5e3f55a77067f1ddfdd4b388318c67daaad0f3fc835dd5940c",
     "guest": "macOS 14.8.9 (23J631), x86_64, QEMU/KVM",
     "locale": "en-US, Singapore, Asia/Singapore",
     "mode": "Native print mode, dummy OAuth token, first-party URL through local CONNECT mock",
-    "scope": "Cold inference TLS handshake captured passively on the virtual NIC during a successful direct first-party OAuth request; key material omitted."
+    "scope": "Four cold inference ClientHellos at the local CONNECT mock. Key material omitted."
   },
   "record_version": 769,
-  "record_size": 1508,
+  "record_size": 1514,
   "session_id_length": 32,
   "compression_methods": [
     0
@@ -99,7 +102,7 @@
     "35": "",
     "16": "000908687474702f312e31",
     "5": "0100000000",
-    "13": "001604030804040105030805050108060601080706030201",
+    "13": "001c09050906090404030804040105030805050108060601080706030201",
     "18": "",
     "45": "0101",
     "43": "0403040303"
