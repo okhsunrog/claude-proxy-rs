@@ -475,7 +475,7 @@ messages and system instructions is preserved.
 Generated SDK-style requests include a per-prompt UUID shared by the billing block
 and dispatch headers, a fresh per-request UUID, and the captured main-request class
 and SDK origin/counter fields. Sonnet/Opus 4.6 and Haiku 4.5 use the first-party beta
-defaults measured in 2.1.326. Native beta headers and dispatch values override these
+defaults measured in 2.1.351. Native beta headers and dispatch values override these
 defaults. Message dispatch fields are not added to count-token requests.
 
 This profile covers inference traffic. Application prompts, tool schemas, caching
@@ -487,7 +487,13 @@ classifies a client. The audit has not validated the deployed service end to end
 Anthropic inference uses a separate Rust TLS/HTTP client with ordered headers and
 an explicit ClientHello profile initially derived from
 [CLIProxyAPI 7df56074](https://github.com/router-for-me/CLIProxyAPI/blob/7df56074b252384d878ec4fca840552c6fb5236e/internal/runtime/executor/helps/utls_client.go).
-The current profile is verified against Claude Code 2.1.326 running on macOS 14.8.9
+The HTTP profile was checked on 2026-12-17 against Claude Code 2.1.351
+(darwin-x64 SHA-256 `28fc772f11e3ca5e3f55a77067f1ddfdd4b388318c67daaad0f3fc835dd5940c`).
+The local CONNECT mock saw the same inference beta lists for Sonnet 4.6, Opus 4.6
+and Haiku 4.5 as before. The small Sonnet fixture uses a dummy token, a custom
+system prompt and no tools. Native tools and environment text remain client-specific.
+
+The TLS baseline is Claude Code 2.1.326 running on macOS 14.8.9
 x86_64 in a local QEMU/KVM guest. Capture provenance and normalized TLS fields are
 committed in `src/fixtures/claude-2.1.326-macos-x64-tls.json`. The capture uses a dummy
 OAuth token, a first-party API URL, and a local CONNECT mock; authenticated upstream
@@ -500,7 +506,11 @@ checksum against the client implementation. First-party prompt/request identifie
 and request classification headers are retained when supplied by a native client.
 Prepared diagnostic captures precede transport finalization; their billing checksum
 may differ from the final wire body. Count-token requests are not signed this way.
-The cold ClientHello test also compares the full non-random extension contents,
+On the 2.1.351 mock path, all four inference ClientHellos had the same JA3
+as the baseline but added signature schemes 0x0905, 0x0906 and 0x0904 at the
+front of extension 13 (1514 bytes versus 1508). The current TLS backend does
+not support those ML-DSA schemes in its TLS signature list, so the proxy
+retains the older list. The cold ClientHello test also compares the full non-random extension contents,
 SNI, record size/version, session-ID length and key-share sizes against a passive
 capture of a successful direct OAuth request from the VM. Inference defaults to a
 600-second timeout; explicit request timeouts and valid client timeout headers take

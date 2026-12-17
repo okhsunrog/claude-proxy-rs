@@ -1,4 +1,4 @@
-//! Generated billing text and final-body CCH, checked against macOS 2.1.326.
+//! Generated billing text and final-body CCH, checked against macOS 2.1.351.
 //! Despite its name, x-anthropic-billing-header is system[0].text, not an HTTP
 //! header. The SHA-256 prompt suffix and xxHash64 body checksum are independent.
 //! Algorithm reference: CLIProxyAPI 7df56074, claude_signing.go (MIT notice in
@@ -216,16 +216,16 @@ mod tests {
     fn prompt_marker_preserves_utf16_sampling_and_counting_envelope() {
         // Fixed vectors include a surrogate at a sampled position. These were
         // independently calculated using UTF-16LE sampling and SHA-256.
-        assert_eq!(prompt_suffix(""), "bc0");
-        assert_eq!(prompt_suffix("hi"), "bc0");
-        assert_eq!(prompt_suffix("abcd😀efghijklmnopqrstu"), "673");
+        assert_eq!(prompt_suffix(""), "996");
+        assert_eq!(prompt_suffix("hi"), "996");
+        assert_eq!(prompt_suffix("abcd😀efghijklmnopqrstu"), "23f");
         let body = json!({"messages":[
             {"role":"assistant","content":"ignored"},
             {"role":"user","content":[{"type":"image"},{"type":"text","text":"Reply exactly OK."}]}
         ]});
         assert_eq!(
             prefix(&body, false),
-            "x-anthropic-billing-header: cc_version=2.1.326.dd3; cc_entrypoint=sdk-cli;"
+            "x-anthropic-billing-header: cc_version=2.1.351.c6c; cc_entrypoint=sdk-cli;"
         );
         // Header literals must stay aligned with the version used in the hash.
         assert!(crate::constants::INFERENCE_USER_AGENT.contains(CAPTURED_CLAUDE_CODE_VERSION));
@@ -236,7 +236,7 @@ mod tests {
     fn billing_marker_matches_captured_prompt_and_changes_with_prompt() {
         let body = json!({"messages":[{"role":"user","content":"Reply exactly OK."}]});
         let billing = prefix(&body, true);
-        assert!(billing.starts_with("x-anthropic-billing-header: cc_version=2.1.326.dd3; cc_entrypoint=sdk-cli; cc_prompt_id="));
+        assert!(billing.starts_with("x-anthropic-billing-header: cc_version=2.1.351.c6c; cc_entrypoint=sdk-cli; cc_prompt_id="));
         assert!(billing.ends_with("; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;"));
         assert_ne!(
             billing.split("; cc_prompt_id=").next(),
@@ -262,6 +262,16 @@ mod tests {
     }
 
     #[test]
+    fn matches_current_macos_capture() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../routes/fixtures/claude-2.1.351-macos.json"))
+                .unwrap();
+        let mut body = capture["body"].clone();
+        sign(&mut body).unwrap();
+        assert_eq!(body, capture["body"]);
+    }
+
+    #[test]
     fn matches_native_macos_capture() {
         let body: Value = serde_json::from_str(include_str!(
             "../fixtures/claude-2.1.326-macos-x64-cch.json"
@@ -277,7 +287,7 @@ mod tests {
     fn hashes_identity_and_content_but_excludes_dispatch_fields() {
         let mut body = serde_json::json!({
             "model": "claude-sonnet-4-6", "max_tokens": 100,
-            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.326.dd3; cc_entrypoint=sdk-cli;"}],
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.351.c6c; cc_entrypoint=sdk-cli;"}],
             "metadata": {"user_id": "original"},
             "messages": [{"role": "user", "content": "hello 世界 🦀"}]
         });

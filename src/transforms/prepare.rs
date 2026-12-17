@@ -434,7 +434,7 @@ mod tests {
             system[0]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("x-anthropic-billing-header: cc_version=2.1.326.")
+                .starts_with("x-anthropic-billing-header: cc_version=2.1.351.")
         );
         assert_eq!(system[1]["text"], SYSTEM_PREFIX);
     }

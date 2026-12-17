@@ -295,7 +295,7 @@ pub async fn send_with_reauth(
 
 /// Build a request to the Anthropic API with OAuth headers.
 ///
-/// Headers follow local Claude Code 2.1.326 print-mode captures.
+/// Headers follow local Claude Code 2.1.351 print-mode captures.
 /// Transport framing and application payloads still depend on the caller.
 pub fn build_anthropic_request(
     client: &Client,
@@ -491,7 +491,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("fixtures/claude-2.1.326.json")).unwrap();
-        for fixture in fixtures.as_array().unwrap() {
+        let current: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-2.1.351-macos.json")).unwrap();
+        for fixture in fixtures.as_array().unwrap().iter().chain([&current]) {
             let body = fixture["body"].clone();
             let prepared =
                 crate::transforms::prepare::prepare_anthropic_request(body.clone(), true);
@@ -658,9 +660,17 @@ mod tests {
         )
         .build()
         .unwrap();
-        let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/claude-2.1.326.json")).unwrap();
-        let native = fixtures.as_array().unwrap().last().unwrap();
+        let native: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-2.1.351-macos.json")).unwrap();
+        for (name, value) in native["headers"].as_object().unwrap() {
+            if !name.ends_with("-id") {
+                assert_eq!(
+                    request.headers()[name.as_str()],
+                    value.as_str().unwrap(),
+                    "{name}"
+                );
+            }
+        }
         assert_eq!(
             request.headers()["anthropic-beta"],
             native["headers"]["anthropic-beta"].as_str().unwrap()
